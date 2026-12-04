@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-04
+## [1.46.0] - 2026-12-04
 
 ### Fixed
 - **Betreffzeilen werden dekodiert geprüft.** „Grüße“ gilt nicht länger als Großschreibung, und
