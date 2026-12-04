@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-04
+## [1.45.4] - 2026-12-04
 
 ### Changed
 - **Die Version vergibt die CI beim Merge eines Pull Requests.** Die Stufe kommt aus dem Label
