@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Fixed
+- **Eine Domain ohne Empfangsmöglichkeit kostet jetzt wirklich einmal Punkte.** In 1.46.0 zogen
+  `MX-Records`, `A/AAAA-Records` und die Empfangsprüfung weiterhin einzeln ab. Die Punkte zählen
+  jetzt allein bei `MX-Records`; die übrigen Befunde bleiben als Warnung ohne Abzug sichtbar. Eine
+  abweichende Bounce-Domain wird für sich bewertet.
+
 ## [1.46.0] - 2026-12-04
 
 ### Fixed

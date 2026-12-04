@@ -93,34 +93,63 @@ func TestNullMXCannotReceive(t *testing.T) {
 		"null.test": {dns.TypeMX: {"0 ."}, dns.TypeA: {"203.0.113.7"}},
 	})
 	ctx := context.Background()
-	for _, c := range []model.CheckResult{envelopeBounceMXCheck(ctx, "null.test"), fromDomainReceiveCheck(ctx, "null.test", "other.test")} {
-		if c.Status != "warn" || c.ScoreDelta >= 0 || !strings.Contains(c.Summary, "Null-MX") {
-			t.Errorf("%s: %s %v (%s)", c.ID, c.Status, c.ScoreDelta, c.Summary)
+	for _, c := range []model.CheckResult{
+		mxRecordCheck(ctx, "null.test"),
+		envelopeBounceMXCheck(ctx, "null.test", "other.test"),
+		fromDomainReceiveCheck(ctx, "null.test", "other.test"),
+	} {
+		if c.Status != "warn" || !strings.Contains(c.Summary, "Null-MX") {
+			t.Errorf("%s: %s (%s)", c.ID, c.Status, c.Summary)
 		}
-	}
-	if c := mxRecordCheck(ctx, "null.test"); c.Status != "warn" || c.ScoreDelta != 0 || !strings.Contains(c.Summary, "Null-MX") {
-		t.Errorf("mx_records: %s %v (%s)", c.Status, c.ScoreDelta, c.Summary)
 	}
 }
 
-// A domain that cannot receive mail costs points once.
-func TestAnUnreachableDomainIsScoredOnce(t *testing.T) {
-	fakeZone(t, map[string]map[uint16][]string{"onlya.test": {dns.TypeA: {"203.0.113.7"}}})
-	ctx := context.Background()
-	for _, c := range []model.CheckResult{mxRecordCheck(ctx, "nothing.test"), addressRecordCheck(ctx, "nothing.test")} {
-		if c.Status != "warn" || c.ScoreDelta != 0 {
-			t.Errorf("%s: %s %v, want a warning without points", c.ID, c.Status, c.ScoreDelta)
+// A domain that cannot receive mail costs points once. The points of the
+// finished report count, after the weighting by importance.
+func TestAnUnreachableDomainCostsPointsOnce(t *testing.T) {
+	fakeZone(t, map[string]map[uint16][]string{
+		"null.test":      {dns.TypeMX: {"0 ."}},
+		"onlya.test":     {dns.TypeA: {"203.0.113.7"}},
+		"otherdead.test": {},
+	})
+	for _, tc := range []struct{ from, envelope string }{
+		{"dead.test", "dead.test"},
+		{"null.test", "null.test"},
+		{"onlya.test", "onlya.test"},
+		{"dead.test", "otherdead.test"},
+	} {
+		report := New(Options{}).Analyze(context.Background(), Input{
+			Message:    model.Message{SMTPFrom: "b@" + tc.envelope, RawSource: "From: a@" + tc.from + "\r\nSubject: s\r\n\r\nHallo"},
+			SMTPDomain: "example.test",
+		})
+		got := map[string]float64{}
+		for _, c := range report.Checks {
+			switch c.ID {
+			case "mx_records", "address_records", "from_domain_rcv", "envelope_mx":
+				got[c.ID] = c.ScoreDelta
+			}
+		}
+		if got["mx_records"] >= 0 {
+			t.Errorf("%v: mx_records carries the points, got %v", tc, got)
+		}
+		if got["address_records"] != 0 || got["from_domain_rcv"] != 0 {
+			t.Errorf("%v: the same fact is scored again: %v", tc, got)
+		}
+		// Another bounce domain is a fact of its own.
+		if same := tc.from == tc.envelope; same != (got["envelope_mx"] == 0) {
+			t.Errorf("%v: envelope_mx %v", tc, got["envelope_mx"])
 		}
 	}
-	if c := fromDomainReceiveCheck(ctx, "nothing.test", "other.test"); c.ScoreDelta >= 0 {
-		t.Errorf("from_domain_rcv carries the points: %v", c.ScoreDelta)
-	}
-	if c := envelopeBounceMXCheck(ctx, "nothing.test"); c.ScoreDelta >= 0 {
-		t.Errorf("envelope_mx carries the points: %v", c.ScoreDelta)
-	}
-	// With an address but no MX the missing MX record stays the one finding.
-	if c := mxRecordCheck(ctx, "onlya.test"); c.ScoreDelta >= 0 {
-		t.Errorf("mx_records without MX but with an address: %v", c.ScoreDelta)
+}
+
+func TestRecheckKeepsTheSingleScore(t *testing.T) {
+	fakeZone(t, nil)
+	in := RecheckInput{FromDomain: "dead.test", EnvelopeDomain: "dead.test", ReturnDomain: "dead.test"}
+	for id, scored := range map[string]bool{"mx_records": true, "address_records": false, "from_domain_rcv": false, "envelope_mx": false} {
+		res, ok := New(Options{}).Recheck(context.Background(), id, in)
+		if !ok || (res.ScoreDelta < 0) != scored {
+			t.Errorf("%s: %v %v (%s)", id, ok, res.ScoreDelta, res.Summary)
+		}
 	}
 }
 

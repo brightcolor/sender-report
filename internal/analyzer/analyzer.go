@@ -164,7 +164,7 @@ func (e *Engine) Recheck(ctx context.Context, id string, in RecheckInput) (res m
 	case "dkim_keylength":
 		res = dkimKeyLengthCheck(ctx, in.DKIMSignature)
 	case "envelope_mx":
-		res = envelopeBounceMXCheck(ctx, firstNonEmpty(in.ReturnDomain, in.EnvelopeDomain))
+		res = envelopeBounceMXCheck(ctx, firstNonEmpty(in.ReturnDomain, in.EnvelopeDomain), primary)
 	case "mta_sts":
 		res = mtaStsCheck(ctx, primary)
 	case "tls_rpt":
@@ -205,6 +205,20 @@ func (e *Engine) Recheck(ctx context.Context, id string, in RecheckInput) (res m
 // recheckPendingDetailKey marks a recheck result that could establish only that
 // a record exists, without being able to confirm the check itself.
 const recheckPendingDetailKey = "recheck_pending"
+
+// scoredElsewhereDetailKey markiert einen Befund, dessen Punkte schon bei einer
+// anderen Prüfung zählen. enrichCheckResult setzt die Punkte dann auf 0; ein
+// ScoreDelta aus der Prüffunktion selbst würde dort überschrieben.
+const scoredElsewhereDetailKey = "scored_in"
+
+// scoredByMXCheck: Dieselbe Domain bewertet bereits die Prüfung "MX-Records".
+func scoredByMXCheck(c model.CheckResult) model.CheckResult {
+	if c.TechnicalDetails == nil {
+		c.TechnicalDetails = map[string]string{}
+	}
+	c.TechnicalDetails[scoredElsewhereDetailKey] = "MX-Records"
+	return c
+}
 
 // recheckUnconfirmed builds that result: informational in tone, but carrying the
 // score delta of the finding it replaces.
@@ -790,7 +804,7 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 				if nullSender {
 					return one(info("envelope_mx", "Bounce-Empfang (Envelope-MX)", 0.0, "Leerer Envelope-Absender (<>): Auf diese Mail folgen keine Bounces, die Prüfung der Bounce-Domain entfällt.", ""))
 				}
-				return one(envelopeBounceMXCheck(c, firstNonEmpty(returnPathDomain, envelopeDomain)))
+				return one(envelopeBounceMXCheck(c, firstNonEmpty(returnPathDomain, envelopeDomain), primaryDomain))
 			}},
 			{"mta_sts", func(c context.Context) []model.CheckResult { return one(mtaStsCheck(c, primaryDomain)) }},
 			{"tls_rpt", func(c context.Context) []model.CheckResult { return one(tlsRptCheck(c, primaryDomain)) }},
@@ -1183,15 +1197,13 @@ func mxRecordCheck(ctx context.Context, domain string) model.CheckResult {
 		return unresolved("mx_records", "MX-Records", "Die MX-Einträge")
 	}
 	if st == dnsAbsent {
-		// Eine Domain ohne MX und ohne Adresse kostet bei der Empfangsfähigkeit
-		// Punkte, hier deshalb keine zweiten.
 		if _, ipSt := lookupIPAddr(ctx, domain); ipSt == dnsAbsent {
-			return warn("mx_records", "MX-Records", 0.0, fmt.Sprintf("Für %s wurde kein MX-Record gefunden und auch kein A/AAAA-Record. Die Punkte dafür zieht die Prüfung der Empfangsfähigkeit ab.", domain), fmt.Sprintf("Falls %s E-Mails empfangen soll, in der DNS-Zone einen MX-Record setzen, z. B. %s. MX 10 mail.%s.", domain, domain, domain))
+			return warn("mx_records", "MX-Records", -0.3, fmt.Sprintf("Für %s wurde kein MX-Record gefunden und auch kein A/AAAA-Record. Antworten und Rückläufer an diese Domain haben kein Ziel.", domain), fmt.Sprintf("Falls %s E-Mails empfangen soll, in der DNS-Zone einen MX-Record setzen, z. B. %s. MX 10 mail.%s.", domain, domain, domain))
 		}
 		return warn("mx_records", "MX-Records", -0.3, fmt.Sprintf("Für %s wurde kein MX-Record gefunden.", domain), fmt.Sprintf("Falls %s E-Mails empfangen soll, in der DNS-Zone einen MX-Record setzen, z. B. %s. MX 10 mail.%s.", domain, domain, domain))
 	}
 	if isNullMX(mxs) {
-		return warn("mx_records", "MX-Records", 0.0, fmt.Sprintf("%s nimmt laut Null-MX (MX 0 .) keine Mail an. Die Punkte dafür zieht die Prüfung der Empfangsfähigkeit ab.", domain), fmt.Sprintf("Soll %s Antworten und Rückläufer empfangen, den Null-MX durch einen MX-Record auf einen Mailserver ersetzen.", domain))
+		return warn("mx_records", "MX-Records", -0.3, fmt.Sprintf("%s nimmt laut Null-MX (MX 0 .) keine Mail an.", domain), fmt.Sprintf("Soll %s Antworten und Rückläufer empfangen, den Null-MX durch einen MX-Record auf einen Mailserver ersetzen.", domain))
 	}
 	values := make([]string, 0, len(mxs))
 	for _, mx := range mxs {
@@ -1230,10 +1242,9 @@ func addressRecordCheck(ctx context.Context, domain string) model.CheckResult {
 		case mxSt == dnsUnavailable:
 			return unresolved("address_records", "A/AAAA-Records", "Die MX- und A/AAAA-Einträge von "+domain)
 		}
-		// Die Punkte zieht die Prüfung der Empfangsfähigkeit ab.
-		return withDetails(warn("address_records", "A/AAAA-Records", 0.0,
+		return scoredByMXCheck(withDetails(warn("address_records", "A/AAAA-Records", 0.0,
 			fmt.Sprintf("%s hat weder A/AAAA- noch MX-Records. Antworten und Rückläufer an diese Domain haben kein Ziel.", domain),
-			fmt.Sprintf("MX-Record für %s auf den Mailserver setzen (oder A/AAAA, wenn die Domain selbst der Mailserver ist).", domain)), det)
+			fmt.Sprintf("MX-Record für %s auf den Mailserver setzen (oder A/AAAA, wenn die Domain selbst der Mailserver ist).", domain)), det))
 	}
 	values := make([]string, 0, len(ips))
 	for _, ip := range ips {
@@ -1627,13 +1638,21 @@ func displayNameCheck(fromHeader, fromDomain string) model.CheckResult {
 }
 
 // envelopeBounceMXCheck verifies the bounce (Return-Path/Envelope-From) domain
-// can actually receive delivery status notifications.
-func envelopeBounceMXCheck(ctx context.Context, bounceDomain string) model.CheckResult {
+// can actually receive delivery status notifications. mxDomain ist die Domain
+// der Prüfung "MX-Records"; ist es dieselbe, zählen die Punkte dort.
+func envelopeBounceMXCheck(ctx context.Context, bounceDomain, mxDomain string) model.CheckResult {
 	bounceDomain = strings.TrimSpace(strings.TrimSuffix(strings.ToLower(bounceDomain), "."))
 	if bounceDomain == "" {
 		return info("envelope_mx", "Bounce-Empfang (Envelope-MX)", 0.0, "Keine Envelope-/Return-Path-Domain für den Bounce-MX-Check ermittelbar.", "Envelope-From/Return-Path mit einer eigenen Domain setzen.")
 	}
 	det := map[string]string{"bounce_domain": bounceDomain}
+	unreachable := func(c model.CheckResult) model.CheckResult {
+		c = withDetails(c, det)
+		if bounceDomain == normDomain(mxDomain) {
+			return scoredByMXCheck(c)
+		}
+		return c
+	}
 	mxs, mxSt := lookupMX(ctx, bounceDomain)
 	if mxSt == dnsUnavailable {
 		return withDetails(unresolved("envelope_mx", "Bounce-Empfang (Envelope-MX)", "Die MX-Einträge der Bounce-Domain "+bounceDomain), det)
@@ -1647,10 +1666,10 @@ func envelopeBounceMXCheck(ctx context.Context, bounceDomain string) model.Check
 		if ipSt == dnsOK {
 			return withDetails(info("envelope_mx", "Bounce-Empfang (Envelope-MX)", 0.0, fmt.Sprintf("Bounce-Domain %s hat keinen MX, aber A/AAAA (impliziter MX) – Bounces sind grenzwertig zustellbar.", bounceDomain), "Für sauberes Bounce-Handling einen MX-Record auf der Bounce-Domain setzen."), det)
 		}
-		return withDetails(warn("envelope_mx", "Bounce-Empfang (Envelope-MX)", -0.5, fmt.Sprintf("Bounce-Domain %s hat weder MX noch A/AAAA – Unzustellbarkeits-Benachrichtigungen (Bounces) können nicht zugestellt werden.", bounceDomain), "MX-Record für die Envelope-From/Return-Path-Domain setzen, damit Bounces ankommen."), det)
+		return unreachable(warn("envelope_mx", "Bounce-Empfang (Envelope-MX)", -0.5, fmt.Sprintf("Bounce-Domain %s hat weder MX noch A/AAAA – Unzustellbarkeits-Benachrichtigungen (Bounces) können nicht zugestellt werden.", bounceDomain), "MX-Record für die Envelope-From/Return-Path-Domain setzen, damit Bounces ankommen."))
 	}
 	if isNullMX(mxs) {
-		return withDetails(warn("envelope_mx", "Bounce-Empfang (Envelope-MX)", -0.5, fmt.Sprintf("Bounce-Domain %s nimmt laut Null-MX (MX 0 .) keine Mail an – Bounces können nicht zugestellt werden.", bounceDomain), "Für die Envelope-From/Return-Path-Domain einen MX-Record auf einen Mailserver setzen."), det)
+		return unreachable(warn("envelope_mx", "Bounce-Empfang (Envelope-MX)", -0.5, fmt.Sprintf("Bounce-Domain %s nimmt laut Null-MX (MX 0 .) keine Mail an – Bounces können nicht zugestellt werden.", bounceDomain), "Für die Envelope-From/Return-Path-Domain einen MX-Record auf einen Mailserver setzen."))
 	}
 	return withDetails(pass("envelope_mx", "Bounce-Empfang (Envelope-MX)", 0.1, fmt.Sprintf("Bounce-Domain %s kann Bounces empfangen (%d MX-Record(s)).", bounceDomain, len(mxs)), ""), det)
 }
@@ -1664,7 +1683,7 @@ func fromDomainReceiveCheck(ctx context.Context, fromDomain, bounceDomain string
 	}
 	mxs, mxSt := lookupMX(ctx, fromDomain)
 	if mxSt == dnsOK && isNullMX(mxs) {
-		return warn("from_domain_rcv", "From-Domain Empfangsfähigkeit", -0.4, "From-Domain nimmt laut Null-MX (MX 0 .) keine E-Mails an. Antworten an den Absender gehen verloren.", "MX-Record für die From-Domain setzen oder eine antwortfähige From-Adresse verwenden.")
+		return scoredByMXCheck(warn("from_domain_rcv", "From-Domain Empfangsfähigkeit", -0.4, "From-Domain nimmt laut Null-MX (MX 0 .) keine E-Mails an. Antworten an den Absender gehen verloren.", "MX-Record für die From-Domain setzen oder eine antwortfähige From-Adresse verwenden."))
 	}
 	if mxSt == dnsOK {
 		return pass("from_domain_rcv", "From-Domain Empfangsfähigkeit", 0.0, "From-Domain hat MX-Record(s) – Antworten und Bounces sind zustellbar.", "")
@@ -1679,7 +1698,7 @@ func fromDomainReceiveCheck(ctx context.Context, fromDomain, bounceDomain string
 	if ipSt == dnsOK {
 		return info("from_domain_rcv", "From-Domain Empfangsfähigkeit", 0.0, "From-Domain hat keinen MX, aber A/AAAA-Record (impliziter Fallback).", "Für sauberes Handling einen MX-Record auf der From-Domain setzen.")
 	}
-	return warn("from_domain_rcv", "From-Domain Empfangsfähigkeit", -0.4, "From-Domain kann keine E-Mails empfangen (kein MX, kein A/AAAA). Antworten an den Absender gehen verloren.", "MX-Record für die From-Domain setzen oder eine antwortfähige From-Adresse verwenden.")
+	return scoredByMXCheck(warn("from_domain_rcv", "From-Domain Empfangsfähigkeit", -0.4, "From-Domain kann keine E-Mails empfangen (kein MX, kein A/AAAA). Antworten an den Absender gehen verloren.", "MX-Record für die From-Domain setzen oder eine antwortfähige From-Adresse verwenden."))
 }
 
 // ── Group B: DNS maturity signals (extra lookups in the sender's own zone) ──
@@ -2316,6 +2335,8 @@ func enrichCheckResult(c model.CheckResult, ctx checkContext) model.CheckResult 
 	// consistent and realistic; a few checks compute their own continuous or
 	// reputation-based magnitude and keep it.
 	switch {
+	case c.TechnicalDetails[scoredElsewhereDetailKey] != "":
+		c.ScoreDelta = 0
 	case c.TechnicalDetails[recheckPendingDetailKey] != "":
 		// A recheck that could only confirm a record exists carries the delta of
 		// the finding it replaces (see RecheckInput.pendingDelta). Re-deriving it
