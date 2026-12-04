@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-04
+## [1.45.8] - 2026-12-04
 
 ### Fixed
 - **Subdomains derselben Organisation gelten auch bei `Envelope-From / Header-From` als passend**,
