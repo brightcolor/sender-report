@@ -28,8 +28,8 @@ func TestRelaxedAlignment(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if got := relaxedAligned(tc.auth, tc.from); got != tc.want {
-			t.Errorf("relaxedAligned(%q, %q) = %v, want %v (%s)", tc.auth, tc.from, got, tc.want, tc.why)
+		if got := RelaxedAligned(tc.auth, tc.from); got != tc.want {
+			t.Errorf("RelaxedAligned(%q, %q) = %v, want %v (%s)", tc.auth, tc.from, got, tc.want, tc.why)
 		}
 	}
 }
@@ -57,7 +57,7 @@ func TestDKIMSigningDomainsReadsEverySignature(t *testing.T) {
 	// The point of reading all of them: alignment must be found on the second.
 	aligned := false
 	for _, d := range got {
-		if relaxedAligned(d, "meine-firma.de") {
+		if RelaxedAligned(d, "meine-firma.de") {
 			aligned = true
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -115,6 +116,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	var helo, mailFrom string
 	var rcptTo []string
 	var isTLS bool
+	// MAIL FROM:<> ist gültig (Bounces, Abwesenheitsnotizen), deshalb merkt sich
+	// ein eigener Schalter, ob die Transaktion begonnen hat.
+	var hasSender bool
+	resetTransaction := func() {
+		mailFrom, hasSender, rcptTo = "", false, nil
+	}
 
 	for {
 		line, err := r.ReadString('\n')
@@ -130,6 +137,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		switch {
 		case strings.HasPrefix(upper, "EHLO ") || strings.HasPrefix(upper, "HELO "):
 			helo = strings.TrimSpace(line[5:])
+			resetTransaction()
 			writeLine(conn, "250-"+s.Domain)
 			// RFC 6152: without this a sender with 8-bit text has to re-encode the
 			// body after signing it, and the DKIM body hash no longer matches.
@@ -159,16 +167,25 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			r = bufio.NewReader(conn)
 			isTLS = true
 			// Session-Status zurücksetzen (RFC 3207).
-			helo, mailFrom = "", ""
-			rcptTo = nil
+			helo = ""
+			resetTransaction()
 
 		case strings.HasPrefix(upper, "MAIL FROM:"):
 			if value, ok := unsupportedBodyType(line[len("MAIL FROM:"):]); ok {
 				writeLine(conn, "501 5.5.4 BODY="+value+" wird nicht unterstützt. Bitte BODY=8BITMIME oder BODY=7BIT senden oder den Parameter weglassen.")
 				continue
 			}
-			mailFrom = extractSMTPPath(line[len("MAIL FROM:"):])
-			rcptTo = rcptTo[:0]
+			arg := strings.TrimSpace(line[len("MAIL FROM:"):])
+			sender := extractSMTPPath(arg)
+			// Ohne spitze Klammern zählt nur eine Adresse, sonst würde ein
+			// Parameter wie BODY=8BITMIME zum Absender.
+			bare := !strings.HasPrefix(arg, "<")
+			if (sender == "" && !strings.HasPrefix(arg, "<>")) || (bare && !strings.Contains(sender, "@")) {
+				writeLine(conn, "501 5.1.7 Absender fehlt. Bitte MAIL FROM:<adresse@domain> senden, für Unzustellbarkeitsmeldungen MAIL FROM:<>.")
+				continue
+			}
+			resetTransaction()
+			mailFrom, hasSender = sender, true
 			writeLine(conn, "250 2.1.0 OK")
 
 		case strings.HasPrefix(upper, "RCPT TO:"):
@@ -185,15 +202,20 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			writeLine(conn, "250 2.1.5 OK")
 
 		case upper == "DATA":
-			if mailFrom == "" || len(rcptTo) == 0 {
-				writeLine(conn, "503 5.5.1 ungültige Reihenfolge")
+			if !hasSender || len(rcptTo) == 0 {
+				writeLine(conn, "503 5.5.1 Vor DATA bitte erst MAIL FROM und mindestens ein angenommenes RCPT TO senden.")
 				continue
 			}
 			writeLine(conn, "354 Daten senden, Ende mit <CR><LF>.<CR><LF>")
 			data, derr := readData(r, s.MaxMessageBytes)
-			if derr != nil {
-				writeLine(conn, "552 5.3.4 Nachricht zu groß oder fehlerhaft")
+			if errors.Is(derr, errMessageTooLarge) {
+				writeLine(conn, fmt.Sprintf("552 5.3.4 Nachricht zu groß: höchstens %d Bytes erlaubt. Bitte Anhänge verkleinern und erneut senden.", s.MaxMessageBytes))
+				resetTransaction()
 				continue
+			}
+			if derr != nil {
+				s.Logger.Printf("smtp: Nachricht von %s brach vor dem Ende ab: %v", remoteIP, derr)
+				return
 			}
 			for _, rcpt := range rcptTo {
 				if s.HandleMail == nil {
@@ -212,10 +234,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				}
 			}
 			writeLine(conn, "250 2.0.0 eingereiht")
+			resetTransaction()
 
 		case upper == "RSET":
-			mailFrom = ""
-			rcptTo = nil
+			resetTransaction()
 			writeLine(conn, "250 2.0.0 zurückgesetzt")
 
 		case upper == "NOOP":
@@ -279,23 +301,43 @@ func extractSMTPPath(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
+var errMessageTooLarge = errors.New("Nachricht überschreitet die maximale Größe")
+
+// readData liest den DATA-Block bis zur Zeile mit dem einzelnen Punkt. Eine zu
+// große Nachricht wird bis dorthin verworfen, damit ihr Rest nicht als Befehle
+// gelesen wird und der Absender genau eine Antwort bekommt.
 func readData(r *bufio.Reader, maxBytes int64) ([]byte, error) {
 	var out strings.Builder
+	tooLarge, atLineStart := false, true
 	for {
-		line, err := r.ReadString('\n')
-		if err != nil {
+		// ReadSlice liefert überlange Zeilen in Stücken, so wächst der Speicher
+		// nicht mit der Zeilenlänge.
+		chunk, err := r.ReadSlice('\n')
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
 			return nil, err
 		}
-		if line == ".\r\n" || line == ".\n" {
-			break
+		line := string(chunk)
+		if atLineStart {
+			if line == ".\r\n" || line == ".\n" {
+				break
+			}
+			if strings.HasPrefix(line, "..") {
+				line = line[1:]
+			}
 		}
-		if strings.HasPrefix(line, "..") {
-			line = line[1:]
+		atLineStart = err == nil
+		if tooLarge {
+			continue
 		}
 		if int64(out.Len()+len(line)) > maxBytes {
-			return nil, fmt.Errorf("Nachricht überschreitet maximale Größe")
+			tooLarge = true
+			out.Reset()
+			continue
 		}
 		out.WriteString(line)
+	}
+	if tooLarge {
+		return nil, errMessageTooLarge
 	}
 	return []byte(out.String()), nil
 }

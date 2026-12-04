@@ -14,16 +14,21 @@ services:
   #      TLSA-Einträge liefern, die DNSSEC und DANE brauchen.
   #
   # Unbound fragt stattdessen selbst bei den zuständigen Nameservern nach.
+  # Die Konfiguration dafür liegt in deploy/unbound/unbound.conf; ohne sie
+  # würde das Image alles an einen öffentlichen Dienst weiterleiten.
+  # DNS_SUBNET und DNS_ADDRESS in .env ändern, falls das Netz schon belegt ist.
   unbound:
     image: mvance/unbound:latest
     container_name: sender-report-dns
     restart: unless-stopped
     mem_limit: 128m
+    volumes:
+      - ./deploy/unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
     networks:
       srnet:
         # Feste Adresse, weil die anderen Dienste sie unter 'dns:' eintragen
         # müssen — dort sind Dienstnamen nicht erlaubt.
-        ipv4_address: 172.28.0.53
+        ipv4_address: ${DNS_ADDRESS:-172.28.0.53}
     healthcheck:
       test: ["CMD-SHELL", "drill @127.0.0.1 example.org A || exit 1"]
       interval: 60s
@@ -56,7 +61,7 @@ services:
     restart: unless-stopped
     # Alle DNS-Abfragen über den eigenen Resolver, siehe Kommentar bei 'unbound'.
     dns:
-      - 172.28.0.53
+      - ${DNS_ADDRESS:-172.28.0.53}
     networks:
       - srnet
     depends_on:
@@ -82,7 +87,7 @@ services:
     # oder bei den in options.inc eingetragenen öffentlichen Servern — und
     # Spamhaus lehnt genau die ab.
     dns:
-      - 172.28.0.53
+      - ${DNS_ADDRESS:-172.28.0.53}
     networks:
       - srnet
     depends_on:
@@ -111,6 +116,10 @@ services:
   #   container_name: spamd
   #   restart: unless-stopped
   #   mem_limit: 512m
+  #   dns:
+  #     - ${DNS_ADDRESS:-172.28.0.53}
+  #   networks:
+  #     - srnet
   #   # Port 783 nur intern — kein Expose nach außen nötig.
 
 # ── Netzwerk ───────────────────────────────────────────────────────────────
@@ -121,4 +130,4 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.28.0.0/24
+        - subnet: ${DNS_SUBNET:-172.28.0.0/24}

@@ -364,6 +364,12 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 	fromDomain, _ := headerFromDomain(headers.Get("From"))
 	envelopeDomain := domainPart(in.Message.SMTPFrom)
 	returnPathDomain := domainPart(headers.Get("Return-Path"))
+	// MAIL FROM:<> (Bounces, Abwesenheitsnotizen): SPF und DMARC rechnen dann mit
+	// dem HELO-Namen (RFC 7208 §2.4), eine Bounce-Adresse hat die Mail nicht.
+	nullSender := strings.TrimSpace(in.Message.SMTPFrom) == "" && strings.TrimSpace(headers.Get("Return-Path")) == "<>"
+	if nullSender {
+		envelopeDomain = heloDomain(in.Message.HELO)
+	}
 	authHeaderValues := headerValues(headers, "Authentication-Results")
 
 	// Detect mail type early (header-only, no body needed) so type-dependent
@@ -471,12 +477,19 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 			dmarcAt = dm.Domain
 		}
 	}
-	alignedSPF := relaxedAligned(envelopeDomain, fromDomain)
+	alignedSPF := RelaxedAligned(envelopeDomain, fromDomain)
 	dkimDomains := dkimSigningDomains(headers)
+	// Der Empfänger nennt die Domains mit gültiger Signatur; nur sie zählen für
+	// das Alignment.
+	if dkimResult == "pass" {
+		if passed := passedDKIMDomains(authHeaderValues); len(passed) > 0 {
+			dkimDomains = passed
+		}
+	}
 	dkimDomain := firstNonEmpty(dkimDomains...)
 	alignedDKIM := false
 	for _, d := range dkimDomains {
-		if relaxedAligned(d, fromDomain) {
+		if RelaxedAligned(d, fromDomain) {
 			alignedDKIM = true
 			// Report the aligned signature, not merely the first one.
 			dkimDomain = d
@@ -517,12 +530,12 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 		// Name both places that were checked, so nobody publishes a second record
 		// on the subdomain when one on the main domain would do.
 		searched := "_dmarc." + fromDomain
-		if org := registrableDomain(fromDomain); org != "" && org != fromDomain {
+		if org := RegistrableDomain(fromDomain); org != "" && org != fromDomain {
 			searched += " und _dmarc." + org
 		}
 		report.Checks = append(report.Checks, fail("dmarc", "DMARC", -1.2,
 			fmt.Sprintf("Kein DMARC-Record gefunden. Gesucht wurde unter %s.", searched),
-			fmt.Sprintf("Einen TXT-Eintrag `_dmarc.%s` mit `v=DMARC1; p=none; rua=mailto:dmarc@%s` anlegen. Auf der Hauptdomain angelegt gilt er auch für alle Subdomains.", emptyFallback(registrableDomain(fromDomain), "ihre-domain.de"), emptyFallback(registrableDomain(fromDomain), "ihre-domain.de"))))
+			fmt.Sprintf("Einen TXT-Eintrag `_dmarc.%s` mit `v=DMARC1; p=none; rua=mailto:dmarc@%s` anlegen. Auf der Hauptdomain angelegt gilt er auch für alle Subdomains.", emptyFallback(RegistrableDomain(fromDomain), "ihre-domain.de"), emptyFallback(RegistrableDomain(fromDomain), "ihre-domain.de"))))
 	}
 
 	primaryDomain := firstNonEmpty(fromDomain, envelopeDomain)
@@ -557,7 +570,9 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 	}
 
 	// Envelope/Header alignment
-	if fromDomain == "" || envelopeDomain == "" {
+	if nullSender {
+		report.Checks = append(report.Checks, info("from_alignment", "Envelope-From / Header-From", 0.0, "Leerer Envelope-Absender (<>), wie bei Unzustellbarkeitsmeldungen üblich. Der Abgleich mit der From-Domain entfällt.", ""))
+	} else if fromDomain == "" || envelopeDomain == "" {
 		report.Checks = append(report.Checks, warn("from_alignment", "Envelope-From / Header-From", -0.4, "From oder Envelope-From konnte nicht sicher ermittelt werden.", "Absenderfelder konsistent setzen."))
 	} else if fromDomain == envelopeDomain || strings.HasSuffix(envelopeDomain, "."+fromDomain) {
 		report.Checks = append(report.Checks, pass("from_alignment", "Envelope-From / Header-From", 0.2, "Envelope-From und Header-From sind konsistent.", ""))
@@ -570,6 +585,8 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 	// no quality signal, so we mark it N/A to avoid misleading warnings.
 	if mailType == "personal" || mailType == "transactional" {
 		report.Checks = append(report.Checks, na("return_path", "Return-Path", mailType))
+	} else if nullSender {
+		report.Checks = append(report.Checks, info("return_path", "Return-Path", 0.0, "Return-Path ist <>: Die Mail kam mit leerem Envelope-Absender an, wie bei Unzustellbarkeitsmeldungen üblich.", ""))
 	} else if headers.Get("Return-Path") == "" {
 		report.Checks = append(report.Checks, warn("return_path", "Return-Path", -0.5, "Kein Return-Path Header sichtbar.", "Envelope-From und Return-Path klar setzen."))
 	} else if returnPathDomain != "" {
@@ -744,6 +761,9 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 				return one(dkimKeyLengthCheck(c, headers.Get("DKIM-Signature")))
 			}},
 			{"envelope_mx", func(c context.Context) []model.CheckResult {
+				if nullSender {
+					return one(info("envelope_mx", "Bounce-Empfang (Envelope-MX)", 0.0, "Leerer Envelope-Absender (<>): Auf diese Mail folgen keine Bounces, die Prüfung der Bounce-Domain entfällt.", ""))
+				}
 				return one(envelopeBounceMXCheck(c, firstNonEmpty(returnPathDomain, envelopeDomain)))
 			}},
 			{"mta_sts", func(c context.Context) []model.CheckResult { return one(mtaStsCheck(c, primaryDomain)) }},
@@ -756,7 +776,11 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 			}},
 			{"ptr_pattern", func(c context.Context) []model.CheckResult { return one(ptrPatternCheck(c, in.Message.RemoteIP)) }},
 			{"from_domain_rcv", func(c context.Context) []model.CheckResult {
-				return one(fromDomainReceiveCheck(c, fromDomain, firstNonEmpty(returnPathDomain, envelopeDomain)))
+				bounceDomain := firstNonEmpty(returnPathDomain, envelopeDomain)
+				if nullSender {
+					bounceDomain = ""
+				}
+				return one(fromDomainReceiveCheck(c, fromDomain, bounceDomain))
 			}},
 		}
 		if e.opts.EnableRBLChecks {
@@ -1799,8 +1823,8 @@ func daneCheck(ctx context.Context, domain string) model.CheckResult {
 
 // ── Group C: opt-in third-party reputation checks (off by default) ──────────
 
-// registrableDomain returns the eTLD+1 (e.g. example.co.uk) for a hostname.
-// relaxedAligned reports whether an authenticated domain aligns with the From
+// RegistrableDomain returns the eTLD+1 (e.g. example.co.uk) for a hostname.
+// RelaxedAligned reports whether an authenticated domain aligns with the From
 // domain under DMARC's relaxed mode (RFC 7489 §3.1.1): both must share the same
 // organisational domain.
 //
@@ -1809,10 +1833,27 @@ func daneCheck(ctx context.Context, domain string) model.CheckResult {
 // bounce.example.org against From domain mail.example.org, siblings under the
 // same organisation — and it accepted "notexample.org" as aligned with
 // "example.org", because that string does end in the other one.
-func relaxedAligned(authDomain, fromDomain string) bool {
-	a := registrableDomain(authDomain)
-	f := registrableDomain(fromDomain)
+func RelaxedAligned(authDomain, fromDomain string) bool {
+	a := RegistrableDomain(authDomain)
+	f := RegistrableDomain(fromDomain)
 	return a != "" && f != "" && a == f
+}
+
+var dkimPassedDomain = regexp.MustCompile(`(?i)\bdkim=pass\s+header\.d=([^\s;]+)`)
+
+// passedDKIMDomains liest die Domains mit gültiger Signatur aus der obersten
+// Authentication-Results-Zeile, also aus der des Empfängers.
+func passedDKIMDomains(authHeaders []string) []string {
+	if len(authHeaders) == 0 {
+		return nil
+	}
+	var out []string
+	for _, m := range dkimPassedDomain.FindAllStringSubmatch(authHeaders[0], -1) {
+		if d := strings.ToLower(m[1]); d != "unknown" {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // dkimSigningDomains returns the d= domain of every DKIM-Signature header.
@@ -1835,7 +1876,7 @@ func dkimSigningDomains(headers mail.Header) []string {
 	return out
 }
 
-func registrableDomain(domain string) string {
+func RegistrableDomain(domain string) string {
 	d := normDomain(domain)
 	if d == "" {
 		return ""
@@ -1884,7 +1925,7 @@ func rdapRegistrationDate(ctx context.Context, domain string) (time.Time, error)
 }
 
 func domainAgeCheck(ctx context.Context, domain string) model.CheckResult {
-	reg := registrableDomain(domain)
+	reg := RegistrableDomain(domain)
 	if reg == "" {
 		return info("domain_age", "Domain-Alter", 0.0, "Keine Domain für die Altersprüfung ermittelbar.", "")
 	}
@@ -1959,7 +2000,7 @@ func dnsblListed(ctx context.Context, name, provider string) (bool, dnsStatus) {
 }
 
 func domainBlocklistCheck(ctx context.Context, domain string, providers []string) model.CheckResult {
-	reg := registrableDomain(domain)
+	reg := RegistrableDomain(domain)
 	if reg == "" || len(providers) == 0 {
 		return info("domain_blocklist", "Domain-Blocklist", 0.0, "Keine Domain/Provider für die Domain-Blocklist-Prüfung.", "")
 	}
@@ -2000,7 +2041,7 @@ func linkBlocklistCheck(ctx context.Context, links []string, providers []string)
 	doms := map[string]struct{}{}
 	for _, l := range links {
 		if u, err := url.Parse(l); err == nil {
-			if rd := registrableDomain(u.Hostname()); rd != "" {
+			if rd := RegistrableDomain(u.Hostname()); rd != "" {
 				doms[rd] = struct{}{}
 			}
 		}
@@ -3021,7 +3062,16 @@ func summaryEN(id, status, deSummary string, ctx checkContext) string {
 		return "Bulk mail detected but List-Unsubscribe is missing (Gmail/Yahoo requirement since 2024)."
 	case "list_unsub:na":
 		return "Not applicable for this mail type – no impact on score."
+	// Leerer Envelope-Absender
+	case "from_alignment:info":
+		return "Empty envelope sender (<>), as usual for delivery status notifications. No comparison with the From domain applies."
+	case "envelope_mx:info":
+		if strings.Contains(deSummary, "(<>)") {
+			return "Empty envelope sender (<>): no bounces follow this mail, so there is no bounce domain to check."
+		}
 	// Return-Path
+	case "return_path:info":
+		return "Return-Path is <>: the mail arrived with an empty envelope sender, as usual for delivery status notifications."
 	case "return_path:pass":
 		return "Return-Path header is present."
 	case "return_path:warn":
@@ -3685,6 +3735,16 @@ func domainPart(v string) string {
 		return ""
 	}
 	return strings.ToLower(v[at+1:])
+}
+
+// heloDomain liefert den HELO-Namen, wenn er ein Domainname ist. Adressliterale
+// und Namen ohne Punkt zählen nicht.
+func heloDomain(helo string) string {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(helo), "."))
+	if !strings.Contains(h, ".") || strings.HasPrefix(h, "[") || net.ParseIP(h) != nil {
+		return ""
+	}
+	return h
 }
 
 func ptrPlausibility(ctx context.Context, ip, helo string) model.CheckResult {
