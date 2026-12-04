@@ -1,60 +1,65 @@
+# Vergibt beim Merge eines Pull Requests nach main die nächste Version. Die Stufe kommt aus den Labels des Pull Requests (major, minor
+# oder patch; ohne eines dieser Labels gilt patch). scripts/release-version schreibt die Nummer in internal/version/version.go, ersetzt
+# den Platzhalter @@VERSION@@ in CHANGELOG.md und README.md, legt Commit (mit [skip ci]) und annotiertes Tag vMAJOR.MINOR.PATCH an und
+# pusht beide gemeinsam. Danach startet dieser Ablauf die CI für das Tag. Sie baut das Abbild mit der Nummer und "latest". Pull Requests
+# ändern die Version nicht; .github/workflows/version-hint.yml weist darauf hin. Beschreibung: README, Abschnitt "Versions and tags".
+#
+# Die Läufe dieses Ablaufs warten aufeinander, jeder sieht das Tag des vorigen. Ein gescheiterter Lauf lässt sich neu starten (Re-run
+# failed jobs): Er erkennt einen vorhandenen Versions-Commit und holt nur Tag und CI nach. Versuche und Pause stellen die
+# Repository-Variablen RELEASE_PUSH_ATTEMPTS und RELEASE_PUSH_WAIT_SECONDS ein.
+#
+# Ein Tag, das mit dem GITHUB_TOKEN gepusht wird, startet keine weiteren Workflows. Deshalb ruft der letzte Schritt die CI für das Tag
+# ausdrücklich auf (workflow_dispatch ist davon ausgenommen).
 name: release
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: SemVer tag (for example v0.1.1)
-        required: true
-        type: string
-      target:
-        description: Branch or commit to tag
-        required: false
-        default: main
-        type: string
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  tag:
-    runs-on: ubuntu-latest
+  release:
+    if: github.event.pull_request.merged == true
+    # Die Gruppe hängt am Job: Ein ohne Merge geschlossener Pull Request stellt sich so nicht an.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
-    # Workflow inputs reach the scripts below as environment variables, and
-    # "Validate version" checks the format before any other step uses it.
-    env:
-      VERSION: ${{ inputs.version }}
-      REGISTRY: ghcr.io
-      IMAGE_NAME: ${{ github.repository }}
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.target }}
+          ref: main
           fetch-depth: 0
 
-      - name: Validate version
-        shell: bash
+      # Titel und Labels kommen als Umgebungsvariablen an, damit die Shell sie nie als Befehl liest.
+      - name: Version vergeben
+        id: version
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          TITLE: ${{ github.event.pull_request.title }}
+          RELEASE_PUSH_ATTEMPTS: ${{ vars.RELEASE_PUSH_ATTEMPTS }}
+          RELEASE_PUSH_WAIT_SECONDS: ${{ vars.RELEASE_PUSH_WAIT_SECONDS }}
         run: |
-          set -euo pipefail
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "The version input is not a SemVer tag. Start the workflow again with a value like v1.2.3 or v1.2.3-rc.1." >&2
-            exit 1
-          fi
-          if git rev-parse "$VERSION" >/dev/null 2>&1; then
-            echo "Tag $VERSION already exists. Start the workflow again with the next unreleased version." >&2
-            exit 1
-          fi
+          git config user.name "sender-report-release"
+          git config user.email "noreply@github.com"
+          bash scripts/release-version
 
-      - name: Create tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" -m "Release $VERSION"
-          git push origin "$VERSION"
-
-      - name: Create GitHub release
+      - name: CI für das Tag starten
+        if: steps.version.outputs.dispatch == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          NEW: ${{ steps.version.outputs.new }}
         run: |
-          gh release create "$VERSION" \
-            --title "$VERSION" \
-            --notes "Docker images are published by the ci workflow as $REGISTRY/$IMAGE_NAME:$VERSION, semver aliases, and sha tags."
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "v$NEW" || {
+            echo "::error::Die CI für v$NEW ließ sich nicht starten. Bitte diesen Lauf neu starten (Re-run failed jobs); das Tag besteht schon."
+            exit 1
+          }

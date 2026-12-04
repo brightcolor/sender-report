@@ -1,0 +1,26 @@
+# Weist einen Pull Request darauf hin, dass er die Version nicht ändert: Die Nummer vergibt .github/workflows/release.yml beim Merge.
+# Der Lauf bleibt grün; ändert ein Pull Request die Versionsdatei doch, steht ein Hinweis im Protokoll des Laufs.
+name: version hint
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Versionsdatei im Pull Request
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git diff --name-only "origin/$BASE...HEAD" | grep -qx 'internal/version/version.go'; then
+            echo "::warning file=internal/version/version.go::Dieser Pull Request ändert die Versionsdatei. Die Version vergibt GitHub beim Merge nach dem Label major, minor oder patch (ohne Label: patch). Bitte die Änderung an der Versionsnummer entfernen."
+          fi

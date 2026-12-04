@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Changed
+- **Die Version vergibt die CI beim Merge eines Pull Requests.** Die Stufe kommt aus dem Label
+  `major`, `minor` oder `patch`. Das Abbild `latest` entsteht aus dem Versions-Tag, ein Push auf
+  `main` erzeugt `main` und `sha-…`.
+
 ## [1.45.3] - 2026-10-16
 
 ### Fixed

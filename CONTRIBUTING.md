@@ -22,6 +22,9 @@ Thanks for contributing to Sender-Report.
 - Keep runtime footprint low (this project targets small VPS setups).
 - Update `README.md` and `.env.example` if config or operations change.
 - Write clear commit messages.
+- Leave `internal/version/version.go` and tags unchanged; the CI assigns the version on merge.
+  Label the pull request `major`, `minor` or `patch` and write `@@VERSION@@` where the new number
+  belongs (see "Versions and tags" in the README; this line keeps the placeholder).
 
 ## Security
 

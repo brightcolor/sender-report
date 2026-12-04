@@ -258,7 +258,8 @@ Reusable design building blocks: `docs/design-system.md` + `docs/sender-report-t
 
 | Tag | Meaning |
 |---|---|
-| `latest` / `main` | newest image from the `main` branch |
+| `latest` | newest released version |
+| `main` | newest image from the `main` branch |
 | `sha-<shortsha>` | immutable image per commit |
 | `vX.Y.Z` | immutable release tag |
 | `X.Y.Z`, `X.Y`, `X` | SemVer aliases |
@@ -269,6 +270,26 @@ Pin a version for production:
 SENDER_REPORT_IMAGE=ghcr.io/brightcolor/sender-report:v1.15.1
 docker compose pull && docker compose up -d
 ```
+
+## Versions and tags
+
+The CI assigns the version when a pull request is merged into `main`
+(`.github/workflows/release.yml`):
+
+1. Put one label on the pull request: `major` for a breaking change, `minor` for a new
+   feature, `patch` for a fix. Without a label, `patch` applies.
+2. Leave `internal/version/version.go` and the tags unchanged.
+3. Where the new number belongs in text (changelog, README), write the placeholder `@@VERSION@@`.
+
+On merge, `scripts/release-version` computes the number from the highest `vX.Y.Z` tag, writes
+it into the version file, replaces the placeholder in `CHANGELOG.md` and `README.md` (lines that
+mention the word "placeholder" stay as they are), commits with `[skip ci]`, creates the annotated
+tag and starts the `ci` workflow for that tag. The tag build publishes the versioned images and
+`latest`.
+
+If a release run fails, use "Re-run failed jobs": it picks up an existing version commit and adds
+what is missing. The repository variables `RELEASE_PUSH_ATTEMPTS` (1–10, default 3) and
+`RELEASE_PUSH_WAIT_SECONDS` (0–120, default 5) control the push retries.
 
 ## Resources
 
