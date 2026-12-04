@@ -1,0 +1,2 @@
+scripts/next-version text eol=lf
+scripts/release-version text eol=lf
