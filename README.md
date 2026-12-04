@@ -190,6 +190,9 @@ Everything via `.env` (see `.env.example`). The most important variables:
 | `DNS_FALLBACK_RESOLVERS` | external resolvers asked for a TXT record (DKIM key, SPF, DMARC) that the local resolver reports as missing, so a stale negative answer cannot produce a false "record missing" (default `1.1.1.1,8.8.8.8,9.9.9.9`, at most 5, `none` turns it off); the resolvers see the queried domain names, and blocklist lookups always stay with the local resolver |
 | `DNS_FALLBACK_TIMEOUT` | how long each external resolver gets to answer (default `2s`, `500ms` to `10s`) |
 | `RECEIVED_RDNS_TIMEOUT` | how long the reverse lookup of a sending address may take; a name that resolves back to the address goes into the `Received` line as `from <helo> (<name> [<ip>])`, which SpamAssassin reads for `RDNS_NONE` (default `3s`, `500ms` to `10s`) |
+| `SMTP_MAX_COMMAND_LENGTH` | longest SMTP command line that is accepted; a longer one gets `500` (default `4096`, `512` to `65536`) |
+| `SMTP_MAX_RECIPIENTS` | recipients one message may name; further ones get `452` (default `100`, `1` to `1000`) |
+| `HIDDEN_HTML_MAX` | hidden HTML elements (`display:none`, `visibility:hidden`, font size 0) that pass without a finding (default `3`, `1` to `1000`) |
 | `ENABLE_SPAMASSASSIN`, `ENABLE_RSPAMD`, … | external spam filters, optional |
 | `SPAMASSASSIN_WARN_RATIO` | share of the SpamAssassin spam limit from which the finding turns to a warning (default `0.9`: from 4.5 of 5.0; `0.1` to `1.0`) |
 | `ENABLE_DOMAIN_AGE`, `ENABLE_DOMAIN_BLOCKLIST`, `DOMAIN_BLOCKLIST_PROVIDERS` | force third-party checks on globally (default off) |

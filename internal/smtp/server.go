@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brightcolor/sender-report/internal/config"
 	"github.com/brightcolor/sender-report/internal/ratelimit"
 )
 
@@ -32,13 +33,17 @@ type Server struct {
 	Addr            string
 	Domain          string
 	MaxMessageBytes int64
-	TLSConfig       *tls.Config // optional; wenn gesetzt wird STARTTLS angeboten
-	RateLimiter     *ratelimit.Limiter
-	BurstLimiter    *ratelimit.Limiter
-	OnRateLimited   func(remoteIP string)
-	Logger          *log.Logger
-	HandleMail      Handler
-	AllowRecipient  RecipientValidator
+	// MaxCommandLength und MaxRecipients begrenzen Befehlszeile und Empfänger je
+	// Mail; 0 nimmt die Vorgaben aus config.
+	MaxCommandLength int
+	MaxRecipients    int
+	TLSConfig        *tls.Config // optional; wenn gesetzt wird STARTTLS angeboten
+	RateLimiter      *ratelimit.Limiter
+	BurstLimiter     *ratelimit.Limiter
+	OnRateLimited    func(remoteIP string)
+	Logger           *log.Logger
+	HandleMail       Handler
+	AllowRecipient   RecipientValidator
 
 	ln net.Listener
 	wg sync.WaitGroup
@@ -123,8 +128,20 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		mailFrom, hasSender, rcptTo = "", false, nil
 	}
 
+	maxCommand, maxRecipients := s.MaxCommandLength, s.MaxRecipients
+	if maxCommand <= 0 {
+		maxCommand = config.DefaultSMTPMaxCommandLength
+	}
+	if maxRecipients <= 0 {
+		maxRecipients = config.DefaultSMTPMaxRecipients
+	}
+
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readCommand(r, maxCommand)
+		if errors.Is(err, errCommandTooLong) {
+			writeLine(conn, fmt.Sprintf("500 5.5.6 Befehlszeile zu lang: höchstens %d Zeichen. Bitte den Befehl kürzen.", maxCommand))
+			continue
+		}
 		if err != nil {
 			if err != io.EOF {
 				s.Logger.Printf("smtp: Lesefehler von %s: %v", remoteIP, err)
@@ -192,6 +209,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			rcpt := extractSMTPPath(line[len("RCPT TO:"):])
 			if rcpt == "" {
 				writeLine(conn, "501 5.1.3 ungültiger Empfänger")
+				continue
+			}
+			if len(rcptTo) >= maxRecipients {
+				writeLine(conn, fmt.Sprintf("452 4.5.3 Zu viele Empfänger: höchstens %d je Mail. Bitte die übrigen in einer weiteren Mail senden.", maxRecipients))
 				continue
 			}
 			if s.AllowRecipient != nil && !s.AllowRecipient(ctx, rcpt) {
@@ -299,6 +320,35 @@ func extractSMTPPath(s string) string {
 		s = s[:i]
 	}
 	return strings.ToLower(strings.TrimSpace(s))
+}
+
+var errCommandTooLong = errors.New("Befehlszeile zu lang")
+
+// readCommand liest eine Befehlszeile mit höchstens max Zeichen samt
+// Zeilenende. Eine längere wird bis zum Zeilenende verworfen.
+func readCommand(r *bufio.Reader, max int) (string, error) {
+	var line strings.Builder
+	tooLong := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+		if !tooLong {
+			if line.Len()+len(chunk) > max {
+				tooLong = true
+			} else {
+				line.Write(chunk)
+			}
+		}
+		if err == nil {
+			break
+		}
+	}
+	if tooLong {
+		return "", errCommandTooLong
+	}
+	return line.String(), nil
 }
 
 var errMessageTooLarge = errors.New("Nachricht überschreitet die maximale Größe")

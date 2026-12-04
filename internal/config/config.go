@@ -14,21 +14,26 @@ import (
 )
 
 type Config struct {
-	AppName              string
-	HTTPListenAddr       string
-	EnableTLS            bool
-	TLSCertFile          string
-	TLSKeyFile           string
-	ForceHTTPS           bool
-	SMTPListenAddr       string
-	PublicBaseURL        string
-	SMTPDomain           string
-	DBPath               string
-	DataDir              string
-	MailboxTTL           time.Duration
-	RetentionTTL         time.Duration
-	CleanupInterval      time.Duration
-	MaxMessageBytes      int64
+	AppName         string
+	HTTPListenAddr  string
+	EnableTLS       bool
+	TLSCertFile     string
+	TLSKeyFile      string
+	ForceHTTPS      bool
+	SMTPListenAddr  string
+	PublicBaseURL   string
+	SMTPDomain      string
+	DBPath          string
+	DataDir         string
+	MailboxTTL      time.Duration
+	RetentionTTL    time.Duration
+	CleanupInterval time.Duration
+	MaxMessageBytes int64
+	// SMTP_MAX_COMMAND_LENGTH und SMTP_MAX_RECIPIENTS begrenzen den Empfang,
+	// HIDDEN_HTML_MAX die versteckten Elemente ohne Befund.
+	SMTPMaxCommandLength int
+	SMTPMaxRecipients    int
+	HiddenHTMLMax        int
 	MaxActivePerIP       int
 	MaxActiveGlobal      int
 	WebRateLimitPerMin   int
@@ -60,11 +65,11 @@ type Config struct {
 	// SPAMASSASSIN_WARN_RATIO — share of the spam limit (score / limit) from which
 	// the SpamAssassin finding turns to a warning.
 	SpamAssassinWarnRatio float64
-	EnableRspamd             bool
-	RspamdURL                string
-	RspamdPassword           string
-	AlertWebhookURL          string
-	TrustedProxyCIDRs        []string
+	EnableRspamd          bool
+	RspamdURL             string
+	RspamdPassword        string
+	AlertWebhookURL       string
+	TrustedProxyCIDRs     []string
 	// Privacy page operator info
 	PrivacyOperatorName     string
 	PrivacyOperatorAddress  string
@@ -336,6 +341,9 @@ func Load() (Config, error) {
 	if err := loadReceivedRDNSTimeout(&cfg); err != nil {
 		return cfg, err
 	}
+	if err := loadLimits(&cfg); err != nil {
+		return cfg, err
+	}
 	if !slices.Contains(UIThemes, cfg.UIDefaultTheme) {
 		return cfg, fmt.Errorf("UI_DEFAULT_THEME=%q is not a display option of the web interface; set it to one of %s, or remove it to follow the visitor's system setting", cfg.UIDefaultTheme, strings.Join(UIThemes, ", "))
 	}
@@ -383,6 +391,39 @@ func loadDNSFallback(cfg *Config) error {
 	}
 	cfg.DNSFallbackResolvers = resolvers
 	cfg.DNSFallbackTimeout = timeout
+	return nil
+}
+
+// Vorgaben und Grenzen für den SMTP-Empfang und die Inhaltsprüfung.
+const (
+	DefaultSMTPMaxCommandLength = 4096
+	DefaultSMTPMaxRecipients    = 100
+	DefaultHiddenHTMLMax        = 3
+)
+
+// loadLimits reads SMTP_MAX_COMMAND_LENGTH, SMTP_MAX_RECIPIENTS and
+// HIDDEN_HTML_MAX.
+func loadLimits(cfg *Config) error {
+	limits := []struct {
+		key                 string
+		target              *int
+		fallback, low, high int
+		effect              string
+	}{
+		{"SMTP_MAX_COMMAND_LENGTH", &cfg.SMTPMaxCommandLength, DefaultSMTPMaxCommandLength, 512, 65536, "the longest SMTP command line that is accepted"},
+		{"SMTP_MAX_RECIPIENTS", &cfg.SMTPMaxRecipients, DefaultSMTPMaxRecipients, 1, 1000, "how many recipients one message may name"},
+		{"HIDDEN_HTML_MAX", &cfg.HiddenHTMLMax, DefaultHiddenHTMLMax, 1, 1000, "how many hidden HTML elements pass without a finding"},
+	}
+	for _, l := range limits {
+		n, err := getEnvIntChecked(l.key, l.fallback)
+		if err != nil {
+			return err
+		}
+		if n < l.low || n > l.high {
+			return fmt.Errorf("%s=%d is outside %d to %d; it sets %s; remove it to use %d", l.key, n, l.low, l.high, l.effect, l.fallback)
+		}
+		*l.target = n
+	}
 	return nil
 }
 

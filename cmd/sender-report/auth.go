@@ -512,7 +512,7 @@ func lookupSPFRecord(ctx context.Context, domain string) (record string, status 
 	matchCount := 0
 	for _, rec := range txts {
 		rec = strings.TrimSpace(rec)
-		if strings.HasPrefix(strings.ToLower(rec), "v=spf1") {
+		if analyzer.IsSPFRecord(rec) {
 			matchCount++
 			record = rec
 		}
