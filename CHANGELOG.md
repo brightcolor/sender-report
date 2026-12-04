@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Fixed
+- **Subdomains derselben Organisation gelten auch bei `Envelope-From / Header-From` als passend**,
+  etwa `bounce.example.org` und `news.example.org`. Dasselbe gilt für eine Adresse im
+  Anzeigenamen des Absenders.
+
 ## [1.45.7] - 2026-12-04
 
 ### Fixed
