@@ -13,6 +13,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
 	"net/mail"
@@ -28,8 +29,10 @@ import (
 
 	"github.com/miekg/dns"
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/charset"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/brightcolor/sender-report/internal/config"
 	"github.com/brightcolor/sender-report/internal/dnsfallback"
 	"github.com/brightcolor/sender-report/internal/model"
 )
@@ -39,6 +42,9 @@ type Options struct {
 	RBLProviders         []string
 	EnableSpamAssassin   bool
 	SpamAssassinHostPort string
+	// HiddenHTMLMax ist die Zahl versteckter Elemente, bis zu der kein Befund
+	// entsteht; 0 nimmt die Vorgabe aus config.
+	HiddenHTMLMax int
 	// SpamAssassinWarnRatio is the share of the spam limit from which the finding warns.
 	SpamAssassinWarnRatio float64
 	EnableRspamd         bool
@@ -236,7 +242,7 @@ func spfRecordRecheck(ctx context.Context, domain string, in RecheckInput) model
 	}
 	spf := ""
 	for _, r := range recs {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r)), "v=spf1") {
+		if IsSPFRecord(r) {
 			spf = strings.TrimSpace(r)
 		}
 	}
@@ -262,7 +268,7 @@ func spfStrictnessRecheck(ctx context.Context, domain string) model.CheckResult 
 	}
 	spf := make([]string, 0, 1)
 	for _, r := range recs {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r)), "v=spf1") {
+		if IsSPFRecord(r) {
 			spf = append(spf, strings.TrimSpace(r))
 		}
 	}
@@ -394,7 +400,7 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 		recs, st := lookupTXT(ctx, envelopeDomain)
 		spfLookup = st
 		for _, rec := range recs {
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rec)), "v=spf1") {
+			if IsSPFRecord(rec) {
 				spfRecords = append(spfRecords, strings.TrimSpace(rec))
 			}
 		}
@@ -477,7 +483,20 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 			dmarcAt = dm.Domain
 		}
 	}
-	alignedSPF := RelaxedAligned(envelopeDomain, fromDomain)
+	// aspf=s und adkim=s verlangen exakt gleiche Domains.
+	strictSPF, strictDKIM := false, false
+	if len(dmarcRecords) > 0 {
+		record := strings.ToLower(dmarcRecords[0])
+		strictSPF = extractTagValue(record, "aspf") == "s"
+		strictDKIM = extractTagValue(record, "adkim") == "s"
+	}
+	aligned := func(domain string, strict bool) bool {
+		if strict {
+			return domain != "" && normDomain(domain) == normDomain(fromDomain)
+		}
+		return RelaxedAligned(domain, fromDomain)
+	}
+	alignedSPF := aligned(envelopeDomain, strictSPF)
 	dkimDomains := dkimSigningDomains(headers)
 	// Der Empfänger nennt die Domains mit gültiger Signatur; nur sie zählen für
 	// das Alignment.
@@ -489,7 +508,7 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 	dkimDomain := firstNonEmpty(dkimDomains...)
 	alignedDKIM := false
 	for _, d := range dkimDomains {
-		if RelaxedAligned(d, fromDomain) {
+		if aligned(d, strictDKIM) {
 			alignedDKIM = true
 			// Report the aligned signature, not merely the first one.
 			dkimDomain = d
@@ -539,8 +558,15 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 	}
 
 	primaryDomain := firstNonEmpty(fromDomain, envelopeDomain)
-	report.Checks = append(report.Checks, spfAlignmentCheck(fromDomain, envelopeDomain, spfResult, alignedSPF))
-	report.Checks = append(report.Checks, dkimAlignmentCheck(fromDomain, dkimDomain, dkimResult, alignedDKIM))
+	spfAlign := spfAlignmentCheck(fromDomain, envelopeDomain, spfResult, alignedSPF)
+	if strictSPF && !alignedSPF && RelaxedAligned(envelopeDomain, fromDomain) {
+		spfAlign.Summary += " Der DMARC-Eintrag verlangt mit aspf=s exakt gleiche Domains."
+	}
+	dkimAlign := dkimAlignmentCheck(fromDomain, dkimDomain, dkimResult, alignedDKIM)
+	if strictDKIM && !alignedDKIM && RelaxedAligned(dkimDomain, fromDomain) {
+		dkimAlign.Summary += " Der DMARC-Eintrag verlangt mit adkim=s exakt gleiche Domains."
+	}
+	report.Checks = append(report.Checks, spfAlign, dkimAlign)
 	report.Checks = append(report.Checks, dmarcAlignmentCheck(fromDomain, spfResult, dkimResult, alignedSPF, alignedDKIM))
 
 	// Auth depth (Group A) — local, header-derived checks.
@@ -646,10 +672,10 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 		report.Checks = append(report.Checks, info("broken_links", "Broken-Link-Check (HTTP)", 0.0, "Broken-Link-Check deaktiviert – Opt-in erforderlich.", ""))
 	}
 
-	htmlFindings := htmlHeuristics(parsedBody.HTML)
+	htmlFindings := htmlHeuristics(parsedBody.HTML, e.opts.HiddenHTMLMax)
 	report.Checks = append(report.Checks, htmlFindings...)
 
-	subjectChecks, subjectSignals := subjectHeuristics(headers.Get("Subject"))
+	subjectChecks, subjectSignals := subjectHeuristics(decodeHeaderText(headers.Get("Subject")))
 	report.Checks = append(report.Checks, subjectChecks...)
 	report.SpamSignals = append(report.SpamSignals, subjectSignals...)
 
@@ -758,7 +784,7 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 			{"mx_records", func(c context.Context) []model.CheckResult { return one(mxRecordCheck(c, primaryDomain)) }},
 			{"address_records", func(c context.Context) []model.CheckResult { return one(addressRecordCheck(c, primaryDomain)) }},
 			{"dkim_keylength", func(c context.Context) []model.CheckResult {
-				return one(dkimKeyLengthCheck(c, headers.Get("DKIM-Signature")))
+				return one(dkimKeyLengthCheck(c, strings.Join(headers["Dkim-Signature"], "\n")))
 			}},
 			{"envelope_mx", func(c context.Context) []model.CheckResult {
 				if nullSender {
@@ -1157,7 +1183,15 @@ func mxRecordCheck(ctx context.Context, domain string) model.CheckResult {
 		return unresolved("mx_records", "MX-Records", "Die MX-Einträge")
 	}
 	if st == dnsAbsent {
+		// Eine Domain ohne MX und ohne Adresse kostet bei der Empfangsfähigkeit
+		// Punkte, hier deshalb keine zweiten.
+		if _, ipSt := lookupIPAddr(ctx, domain); ipSt == dnsAbsent {
+			return warn("mx_records", "MX-Records", 0.0, fmt.Sprintf("Für %s wurde kein MX-Record gefunden und auch kein A/AAAA-Record. Die Punkte dafür zieht die Prüfung der Empfangsfähigkeit ab.", domain), fmt.Sprintf("Falls %s E-Mails empfangen soll, in der DNS-Zone einen MX-Record setzen, z. B. %s. MX 10 mail.%s.", domain, domain, domain))
+		}
 		return warn("mx_records", "MX-Records", -0.3, fmt.Sprintf("Für %s wurde kein MX-Record gefunden.", domain), fmt.Sprintf("Falls %s E-Mails empfangen soll, in der DNS-Zone einen MX-Record setzen, z. B. %s. MX 10 mail.%s.", domain, domain, domain))
+	}
+	if isNullMX(mxs) {
+		return warn("mx_records", "MX-Records", 0.0, fmt.Sprintf("%s nimmt laut Null-MX (MX 0 .) keine Mail an. Die Punkte dafür zieht die Prüfung der Empfangsfähigkeit ab.", domain), fmt.Sprintf("Soll %s Antworten und Rückläufer empfangen, den Null-MX durch einen MX-Record auf einen Mailserver ersetzen.", domain))
 	}
 	values := make([]string, 0, len(mxs))
 	for _, mx := range mxs {
@@ -1185,7 +1219,7 @@ func addressRecordCheck(ctx context.Context, domain string) model.CheckResult {
 		mxs, mxSt := lookupMX(ctx, domain)
 		det := map[string]string{"domain": domain}
 		switch {
-		case mxSt == dnsOK && len(mxs) > 0:
+		case mxSt == dnsOK && len(mxs) > 0 && !isNullMX(mxs):
 			hosts := make([]string, 0, len(mxs))
 			for _, mx := range mxs {
 				hosts = append(hosts, strings.TrimSuffix(mx.Host, "."))
@@ -1196,7 +1230,8 @@ func addressRecordCheck(ctx context.Context, domain string) model.CheckResult {
 		case mxSt == dnsUnavailable:
 			return unresolved("address_records", "A/AAAA-Records", "Die MX- und A/AAAA-Einträge von "+domain)
 		}
-		return withDetails(warn("address_records", "A/AAAA-Records", -0.3,
+		// Die Punkte zieht die Prüfung der Empfangsfähigkeit ab.
+		return withDetails(warn("address_records", "A/AAAA-Records", 0.0,
 			fmt.Sprintf("%s hat weder A/AAAA- noch MX-Records. Antworten und Rückläufer an diese Domain haben kein Ziel.", domain),
 			fmt.Sprintf("MX-Record für %s auf den Mailserver setzen (oder A/AAAA, wenn die Domain selbst der Mailserver ist).", domain)), det)
 	}
@@ -1446,7 +1481,7 @@ func spfLookupRedirect(ctx context.Context, domain string) string {
 		return ""
 	}
 	for _, r := range recs {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r)), "v=spf1") {
+		if IsSPFRecord(r) {
 			return strings.TrimSpace(r)
 		}
 	}
@@ -1454,7 +1489,25 @@ func spfLookupRedirect(ctx context.Context, domain string) string {
 }
 
 // dkimKeyLengthCheck fetches the DKIM public key via DNS and evaluates its strength.
-func dkimKeyLengthCheck(ctx context.Context, dkimSig string) model.CheckResult {
+// Mehrere Signaturen stehen je in einer Zeile; der Befund nennt die schwächste.
+func dkimKeyLengthCheck(ctx context.Context, dkimSigs string) model.CheckResult {
+	var worst model.CheckResult
+	found := false
+	for _, sig := range strings.Split(dkimSigs, "\n") {
+		if strings.TrimSpace(sig) == "" {
+			continue
+		}
+		if res := dkimSignatureKeyCheck(ctx, sig); !found || res.ScoreDelta < worst.ScoreDelta {
+			worst, found = res, true
+		}
+	}
+	if !found {
+		return dkimSignatureKeyCheck(ctx, "")
+	}
+	return worst
+}
+
+func dkimSignatureKeyCheck(ctx context.Context, dkimSig string) model.CheckResult {
 	if strings.TrimSpace(dkimSig) == "" {
 		return info("dkim_keylength", "DKIM-Schlüssellänge", 0.0, "Keine DKIM-Signatur vorhanden – Schlüssellänge nicht prüfbar.", "DKIM-Signierung im ausgehenden MTA aktivieren.")
 	}
@@ -1478,7 +1531,8 @@ func dkimKeyLengthCheck(ctx context.Context, dkimSig string) model.CheckResult {
 	if keyType == "ed25519" {
 		return withDetails(pass("dkim_keylength", "DKIM-Schlüssellänge", 0.1, "DKIM nutzt Ed25519 – modern und sicher.", ""), det)
 	}
-	der, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(extractTagValue(joined, "p")))
+	// RFC 6376 erlaubt Leerraum innerhalb von p=.
+	der, derr := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(extractTagValue(joined, "p")), ""))
 	if derr != nil || len(der) == 0 {
 		return withDetails(warn("dkim_keylength", "DKIM-Schlüssellänge", -0.3, "DKIM-Public-Key (p=) konnte nicht dekodiert werden.", "DKIM-Record auf gültiges Base64 prüfen."), det)
 	}
@@ -1595,6 +1649,9 @@ func envelopeBounceMXCheck(ctx context.Context, bounceDomain string) model.Check
 		}
 		return withDetails(warn("envelope_mx", "Bounce-Empfang (Envelope-MX)", -0.5, fmt.Sprintf("Bounce-Domain %s hat weder MX noch A/AAAA – Unzustellbarkeits-Benachrichtigungen (Bounces) können nicht zugestellt werden.", bounceDomain), "MX-Record für die Envelope-From/Return-Path-Domain setzen, damit Bounces ankommen."), det)
 	}
+	if isNullMX(mxs) {
+		return withDetails(warn("envelope_mx", "Bounce-Empfang (Envelope-MX)", -0.5, fmt.Sprintf("Bounce-Domain %s nimmt laut Null-MX (MX 0 .) keine Mail an – Bounces können nicht zugestellt werden.", bounceDomain), "Für die Envelope-From/Return-Path-Domain einen MX-Record auf einen Mailserver setzen."), det)
+	}
 	return withDetails(pass("envelope_mx", "Bounce-Empfang (Envelope-MX)", 0.1, fmt.Sprintf("Bounce-Domain %s kann Bounces empfangen (%d MX-Record(s)).", bounceDomain, len(mxs)), ""), det)
 }
 
@@ -1605,7 +1662,10 @@ func fromDomainReceiveCheck(ctx context.Context, fromDomain, bounceDomain string
 	if fromDomain == bounceDomain {
 		return info("from_domain_rcv", "From-Domain Empfangsfähigkeit", 0.0, "From-Domain identisch mit Bounce-Domain – bereits durch Bounce-MX-Check abgedeckt.", "")
 	}
-	_, mxSt := lookupMX(ctx, fromDomain)
+	mxs, mxSt := lookupMX(ctx, fromDomain)
+	if mxSt == dnsOK && isNullMX(mxs) {
+		return warn("from_domain_rcv", "From-Domain Empfangsfähigkeit", -0.4, "From-Domain nimmt laut Null-MX (MX 0 .) keine E-Mails an. Antworten an den Absender gehen verloren.", "MX-Record für die From-Domain setzen oder eine antwortfähige From-Adresse verwenden.")
+	}
 	if mxSt == dnsOK {
 		return pass("from_domain_rcv", "From-Domain Empfangsfähigkeit", 0.0, "From-Domain hat MX-Record(s) – Antworten und Bounces sind zustellbar.", "")
 	}
@@ -1623,6 +1683,12 @@ func fromDomainReceiveCheck(ctx context.Context, fromDomain, bounceDomain string
 }
 
 // ── Group B: DNS maturity signals (extra lookups in the sender's own zone) ──
+
+// isNullMX erkennt "MX 0 .": Die Domain erklärt damit, keine Mail anzunehmen
+// (RFC 7505).
+func isNullMX(mxs []*net.MX) bool {
+	return len(mxs) == 1 && strings.Trim(mxs[0].Host, ".") == ""
+}
 
 func normDomain(d string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
@@ -1855,6 +1921,25 @@ func passedDKIMDomains(authHeaders []string) []string {
 	}
 	return out
 }
+
+// IsSPFRecord erkennt einen SPF-Eintrag: "v=spf1" allein oder gefolgt von einem
+// Leerzeichen (RFC 7208 §4.5).
+func IsSPFRecord(record string) bool {
+	r := strings.ToLower(strings.TrimSpace(record))
+	return r == "v=spf1" || strings.HasPrefix(r, "v=spf1 ")
+}
+
+// decodeHeaderText löst kodierte Wörter (RFC 2047) auf, damit Prüfungen den Text
+// sehen, den der Empfänger liest.
+func decodeHeaderText(v string) string {
+	decoded, err := headerWords.DecodeHeader(v)
+	if err != nil {
+		return v
+	}
+	return decoded
+}
+
+var headerWords = &mime.WordDecoder{CharsetReader: charset.NewReaderLabel}
 
 // dkimSigningDomains returns the d= domain of every DKIM-Signature header.
 //
@@ -2262,7 +2347,8 @@ func enrichCheckResult(c model.CheckResult, ctx checkContext) model.CheckResult 
 		c.TechnicalDetails["header_from_domain"] = emptyFallback(ctx.FromDomain, "none")
 		c.TechnicalDetails["dkim_result"] = emptyFallback(ctx.DKIMResult, "none")
 		c.TechnicalDetails["dkim_domain"] = emptyFallback(ctx.DKIMDomain, "none")
-		c.TechnicalDetails["dkim_signature"] = emptyFallback(ctx.Headers.Get("DKIM-Signature"), "none")
+		// Alle Signaturen, eine je Zeile: die Neuprüfung der Schlüssellänge liest sie.
+		c.TechnicalDetails["dkim_signature"] = emptyFallback(strings.Join(ctx.Headers["Dkim-Signature"], "\n"), "none")
 		c.Explanation = "DKIM (DomainKeys Identified Mail) versieht jede Ihrer Nachrichten beim Versand mit einer Art unsichtbarem Siegel. Den passenden Prüfschlüssel hinterlegen Sie öffentlich in Ihrer Domain-Verwaltung. Der empfangende Server holt ihn dort ab und stellt damit zweierlei fest: dass die Nachricht wirklich aus Ihrem Haus stammt und dass unterwegs niemand daran etwas verändert hat. Bedeutung: sehr hoch – DKIM ist neben SPF die zweite Säule von DMARC. Anders als SPF übersteht es Weiterleitungen, weil das Siegel an der Nachricht hängt und nicht am versendenden Server. Ohne DKIM landen Nachrichten deutlich häufiger im Spam-Ordner."
 		c.Recommendation = dkimRecommendation(ctx)
 		c.DocLinks = dkimDocLinks()
@@ -2407,7 +2493,7 @@ func addCheckSpecificDetails(details map[string]string, id string, ctx checkCont
 		addBodyDetails(details, ctx)
 		details["html_chars"] = strconv.Itoa(len([]rune(body.HTML)))
 	case "subject", "subject_exclaim", "subject_caps":
-		subject := ctx.Headers.Get("Subject")
+		subject := decodeHeaderText(ctx.Headers.Get("Subject"))
 		details["subject"] = emptyFallback(subject, "none")
 		details["subject_chars"] = strconv.Itoa(len([]rune(subject)))
 		details["exclamation_count"] = strconv.Itoa(strings.Count(subject, "!"))
@@ -3974,6 +4060,12 @@ func countImgsWithoutAlt(htmlStr string) (total, noAlt int) {
 func decodeBody(headers textproto.MIMEHeader, body []byte) string {
 	enc := strings.ToLower(strings.TrimSpace(headers.Get("Content-Transfer-Encoding")))
 	switch enc {
+	case "quoted-printable":
+		// Teile einer Multipart-Mail dekodiert mime/multipart schon selbst; eine
+		// einteilige Mail kommt hier an.
+		if decoded, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body))); err == nil {
+			return string(decoded)
+		}
 	case "base64":
 		decoded, err := base64.StdEncoding.DecodeString(removeCRLF(string(body)))
 		if err == nil {
@@ -4011,7 +4103,12 @@ func stripHTML(in string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// markupDeclarations trifft DOCTYPE und Namensräume; ihre Adressen sind keine
+// Links der Mail.
+var markupDeclarations = regexp.MustCompile(`(?is)<!DOCTYPE[^>]*>|\sxmlns(?::[\w-]+)?\s*=\s*(?:"[^"]*"|'[^']*')`)
+
 func extractLinks(in string) []string {
+	in = markupDeclarations.ReplaceAllString(in, " ")
 	re := regexp.MustCompile(`https?://[^\s"'>)]+`)
 	return re.FindAllString(in, -1)
 }
@@ -4388,14 +4485,21 @@ func statusNote(status int) string {
 	}
 }
 
-func htmlHeuristics(htmlBody string) []model.CheckResult {
+var (
+	// Nur die Schriftgröße null versteckt Text, 0.9em ist gut lesbar.
+	hiddenStylePattern = regexp.MustCompile(`(?i)display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|ex|%)?\s*(?:!important\s*)?(?:[;"'}]|$)`)
+	displayNonePattern = regexp.MustCompile(`(?i)display\s*:\s*none`)
+)
+
+func htmlHeuristics(htmlBody string, hiddenMax int) []model.CheckResult {
+	if hiddenMax <= 0 {
+		hiddenMax = config.DefaultHiddenHTMLMax
+	}
 	if strings.TrimSpace(htmlBody) == "" {
 		return []model.CheckResult{info("html", "HTML-Analyse", 0.0, "Kein HTML-Body vorhanden.", "")}
 	}
 	checks := make([]model.CheckResult, 0, 3)
-	lower := strings.ToLower(htmlBody)
-	hiddenCount := strings.Count(lower, "display:none") + strings.Count(lower, "font-size:0") + strings.Count(lower, "visibility:hidden")
-	if hiddenCount > 3 {
+	if len(hiddenStylePattern.FindAllString(htmlBody, -1)) > hiddenMax {
 		checks = append(checks, warn("hidden_html", "Versteckte HTML-Elemente", -0.4, "Mehrere versteckte HTML-Elemente erkannt.", "Versteckte Inhalte reduzieren."))
 	} else {
 		checks = append(checks, pass("hidden_html", "Versteckte HTML-Elemente", 0.1, "Keine auffällige Menge versteckter Elemente.", ""))
@@ -4477,7 +4581,7 @@ func headerHeuristics(headers mail.Header) ([]model.CheckResult, []string) {
 			warnings = append(warnings, "Ungültiges Message-ID Format")
 		}
 	}
-	subject := strings.TrimSpace(headers.Get("Subject"))
+	subject := strings.TrimSpace(decodeHeaderText(headers.Get("Subject")))
 	if subject != "" {
 		subjectLower := strings.ToLower(subject)
 		replyPrefixes := []string{"re:", "fwd:", "fw:", "aw:", "wg:", "sv:", "vs:", "ynt:", "odp:", "res:", "tr:", "ref:", "enc:"}
@@ -4587,7 +4691,7 @@ func newsletterHeuristics(headers mail.Header, body parsedBody, mailType string)
 	}
 
 	htmlLower := strings.ToLower(body.HTML)
-	if strings.Contains(htmlLower, "preheader") || strings.Contains(htmlLower, "display:none") {
+	if strings.Contains(htmlLower, "preheader") || displayNonePattern.MatchString(htmlLower) {
 		checks = append(checks, info("preheader", "Preheader-Heuristik", 0.0, "Möglicher Preheader erkannt.", ""))
 	} else if body.HasHTMLPart {
 		checks = append(checks, warn("preheader", "Preheader-Heuristik", -0.2, "Kein klarer Preheader erkennbar.", "Optional kurzen Preheader ergänzen."))

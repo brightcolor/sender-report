@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Fixed
+- **Betreffzeilen werden dekodiert geprüft.** „Grüße“ gilt nicht länger als Großschreibung, und
+  „AW:“ ohne Bezug oder viele Ausrufezeichen werden erkannt.
+- **Versteckter Text:** `font-size:0.9em` zählt nicht mehr, `display: none` mit Leerzeichen wird
+  auch als Preheader erkannt.
+- **Einteilige Mails in `quoted-printable`** werden vor der Link- und HTML-Prüfung dekodiert.
+- **`DOCTYPE` und `xmlns`-Adressen** zählen nicht als Links.
+- **Null-MX** (`MX 0 .`) gilt als „nimmt keine Mail an“.
+- **Striktes DMARC** (`aspf=s`, `adkim=s`) wird beim Alignment beachtet.
+- **DKIM-Schlüssellänge:** Alle Signaturen werden geprüft, Leerzeichen im Schlüssel sind erlaubt.
+- **SPF:** Nur `v=spf1` gilt als SPF-Eintrag.
+
+### Changed
+- **Eine Domain ohne Empfangsmöglichkeit kostet einmal Punkte.** `MX-Records` und
+  `A/AAAA-Records` warnen weiter, den Abzug trägt die Prüfung der Empfangsfähigkeit.
+- **Der SMTP-Empfang begrenzt Befehlszeilen und Empfänger** (`SMTP_MAX_COMMAND_LENGTH`,
+  `SMTP_MAX_RECIPIENTS`). Die Grenze für versteckte Elemente steht in `HIDDEN_HTML_MAX`.
+
 ## [1.45.8] - 2026-12-04
 
 ### Fixed

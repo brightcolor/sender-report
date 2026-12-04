@@ -550,6 +550,7 @@ func New(cfg config.Config, st *store.Store, logger *log.Logger, metrics *teleme
 		EnableSpamAssassin:       cfg.EnableSpamAssassin,
 		SpamAssassinHostPort:     cfg.SpamAssassinHostPort,
 		SpamAssassinWarnRatio:    cfg.SpamAssassinWarnRatio,
+		HiddenHTMLMax:            cfg.HiddenHTMLMax,
 		EnableRspamd:             cfg.EnableRspamd,
 		RspamdURL:                cfg.RspamdURL,
 		RspamdPassword:           cfg.RspamdPassword,
