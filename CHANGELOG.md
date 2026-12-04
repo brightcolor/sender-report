@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Fixed
+- **`Return-Path` steht jetzt in jeder empfangenen Mail.** Der Empfänger schreibt ihn wie eine
+  normale Zustellung (RFC 5321). Berichte zu Newslettern melden damit keinen fehlenden Header mehr.
+- **Unzustellbarkeitsmeldungen und Abwesenheitsnotizen werden angenommen** (`MAIL FROM:<>`). Der
+  Bericht zieht dafür keine Punkte bei den Prüfungen des Envelope-Absenders ab.
+- **Zu große Mails bekommen genau eine Antwort** mit der erlaubten Größe; ihr Rest wird verworfen.
+- **DMARC:** Der Eintrag der Organisationsdomain gilt auch für Subdomains (mit `sp=`),
+  Schwester-Subdomains sind bei lockerem Alignment ausgerichtet, und jede gültige DKIM-Signatur
+  zählt.
+- **SPF:** `a/24//64` wird je Adressfamilie ausgewertet, und Makros wie `%{i}` oder `%{d}` werden
+  eingesetzt (RFC 7208).
+- **Compose-Vorlage:** Der mitgelieferte Resolver arbeitet jetzt selbst rekursiv
+  (`deploy/unbound/unbound.conf`). Netz und Adresse stehen in `DNS_SUBNET` und `DNS_ADDRESS`.
+  Bestehende Installationen übernehmen beides, indem sie Compose-Datei und Konfiguration
+  aktualisieren.
+
 ## [1.45.6] - 2026-12-04
 
 ### Fixed

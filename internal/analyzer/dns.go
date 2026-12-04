@@ -236,7 +236,7 @@ func lookupDMARCRecord(ctx context.Context, fromDomain string) dmarcLookupResult
 		return res
 	}
 
-	org := registrableDomain(fromDomain)
+	org := RegistrableDomain(fromDomain)
 	if org == "" || org == fromDomain {
 		return dmarcLookupResult{Domain: fromDomain, Status: dnsAbsent}
 	}

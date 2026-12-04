@@ -370,8 +370,8 @@ func TestRegistrableDomain(t *testing.T) {
 		"":                  "",
 	}
 	for in, want := range cases {
-		if got := registrableDomain(in); got != want {
-			t.Errorf("registrableDomain(%q) = %q, want %q", in, got, want)
+		if got := RegistrableDomain(in); got != want {
+			t.Errorf("RegistrableDomain(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

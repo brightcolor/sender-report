@@ -137,6 +137,15 @@ Every check here is a DNS question — SPF, DKIM, DMARC, MX, PTR, DNSSEC, DANE, 
 the blocklists. The compose file therefore ships an `unbound` container and points both
 `sender-report` and `rspamd` at it. **Do not replace it with a public resolver.**
 
+Its configuration is `deploy/unbound/unbound.conf`. Keep that file next to the compose file:
+without it the `mvance/unbound` image forwards every query to a public service. If the subnet
+`172.28.0.0/24` is already in use on your host, set `DNS_SUBNET` and `DNS_ADDRESS` in `.env`.
+To check that the resolver works, this must return an address:
+
+```
+docker compose exec unbound drill @127.0.0.1 2.0.0.127.zen.spamhaus.org A
+```
+
 - **Spamhaus, URIBL and SURBL refuse queries arriving through shared resolvers** such as
   `8.8.8.8` or `1.1.1.1`. They reply with an error code in `127.255.255.0/24`, which means
   neither "listed" nor "clean" — the reputation half of every report stops working. Since

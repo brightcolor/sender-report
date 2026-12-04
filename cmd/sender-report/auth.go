@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/mail"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,16 +19,32 @@ import (
 	"github.com/brightcolor/sender-report/internal/smtp"
 )
 
+// authDNS bündelt die DNS-Abfragen der Empfangsprüfung, damit Tests eigene
+// Antworten liefern.
+type authDNS interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+	LookupIP(ctx context.Context, network, host string) ([]net.IP, error)
+	LookupMX(ctx context.Context, name string) ([]*net.MX, error)
+	LookupAddr(ctx context.Context, addr string) ([]string, error)
+}
+
+var (
+	authResolver authDNS = net.DefaultResolver
+	lookupTXT            = dnsfallback.LookupTXT
+)
+
 type authResults struct {
-	SPFResult   string
-	SPFDomain   string
-	SPFDetail   string
-	DKIMResult  string
-	DKIMDomain  string
-	DKIMDetail  string
-	DMARCResult string
-	FromDomain  string
-	DMARCDetail string
+	SPFResult  string
+	SPFDomain  string
+	SPFDetail  string
+	DKIMResult string
+	DKIMDomain string
+	// DKIMExtraDomains sind weitere Domains mit gültiger Signatur.
+	DKIMExtraDomains []string
+	DKIMDetail       string
+	DMARCResult      string
+	FromDomain       string
+	DMARCDetail      string
 }
 
 func enrichWithReceiverAuthHeaders(ctx context.Context, cfg config.Config, rm smtp.ReceivedMail, raw string) string {
@@ -36,6 +52,7 @@ func enrichWithReceiverAuthHeaders(ctx context.Context, cfg config.Config, rm sm
 	authHeader := buildAuthenticationResultsHeader(cfg.SMTPDomain, res)
 	receivedSPF := buildReceivedSPFHeader(cfg.SMTPDomain, rm, res.SPFResult)
 	detailHeaders := []string{
+		buildReturnPathHeader(rm.MailFrom),
 		receivedHeaderFor(ctx, cfg, rm),
 		authHeader,
 		receivedSPF,
@@ -44,6 +61,18 @@ func enrichWithReceiverAuthHeaders(ctx context.Context, cfg config.Config, rm sm
 		"X-Sender-Report-DMARC-Detail: " + safeAuthValue(emptyFallback(res.DMARCDetail, "none")),
 	}
 	return prependHeaders(raw, detailHeaders)
+}
+
+// buildReturnPathHeader hält den Envelope-Absender fest, wie es die letzte
+// Zustellung tut (RFC 5321 §4.4). Der leere Absender erscheint als <>.
+func buildReturnPathHeader(mailFrom string) string {
+	path := strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f || r == '<' || r == '>' {
+			return -1
+		}
+		return r
+	}, mailFrom)
+	return "Return-Path: <" + path + ">"
 }
 
 func evaluateAuthResults(ctx context.Context, rm smtp.ReceivedMail, raw string) authResults {
@@ -59,14 +88,35 @@ func evaluateAuthResults(ctx context.Context, rm smtp.ReceivedMail, raw string) 
 	out.SPFDomain = spfDomain
 	out.SPFDetail = spfDetail
 
-	dkimRes, dkimDomain, dkimDetail := evaluateDKIM(ctx, raw)
+	dkimRes, dkimDomain, passed, dkimDetail := evaluateDKIM(ctx, raw)
 	out.DKIMResult = dkimRes
 	out.DKIMDomain = dkimDomain
 	out.DKIMDetail = dkimDetail
-
 	out.FromDomain = fromDomain(raw)
-	out.DMARCResult, out.DMARCDetail = evaluateDMARC(ctx, out.FromDomain, out.SPFResult, out.SPFDomain, out.DKIMResult, out.DKIMDomain)
+	if len(passed) > 0 {
+		passed = alignedFirst(passed, out.FromDomain)
+		out.DKIMDomain, out.DKIMExtraDomains = passed[0], passed[1:]
+	}
 
+	out.DMARCResult, out.DMARCDetail = evaluateDMARC(ctx, out.FromDomain, out.SPFResult, out.SPFDomain, out.DKIMResult, passed)
+
+	return out
+}
+
+// alignedFirst stellt die Domain nach vorn, die am besten zur From-Domain passt:
+// gleich, dann dieselbe Organisation, dann die übrigen in ihrer Reihenfolge.
+func alignedFirst(domains []string, from string) []string {
+	rank := func(d string) int {
+		switch {
+		case strings.EqualFold(d, from):
+			return 0
+		case analyzer.RelaxedAligned(d, from):
+			return 1
+		}
+		return 2
+	}
+	out := append([]string(nil), domains...)
+	sort.SliceStable(out, func(i, j int) bool { return rank(out[i]) < rank(out[j]) })
 	return out
 }
 
@@ -78,13 +128,19 @@ func buildAuthenticationResultsHeader(authServID string, res authResults) string
 	dkimDomain := safeAuthValue(emptyFallback(res.DKIMDomain, "unknown"))
 	fromDomain := safeAuthValue(emptyFallback(res.FromDomain, "unknown"))
 
+	extra := ""
+	for _, d := range res.DKIMExtraDomains {
+		extra += "; dkim=pass header.d=" + safeAuthValue(d)
+	}
+
 	line := fmt.Sprintf(
-		"Authentication-Results: %s; spf=%s smtp.mailfrom=%s; dkim=%s header.d=%s; dmarc=%s header.from=%s",
+		"Authentication-Results: %s; spf=%s smtp.mailfrom=%s; dkim=%s header.d=%s%s; dmarc=%s header.from=%s",
 		authServID,
 		safeAuthValue(res.SPFResult),
 		spfDomain,
 		safeAuthValue(res.DKIMResult),
 		dkimDomain,
+		extra,
 		safeAuthValue(res.DMARCResult),
 		fromDomain,
 	)
@@ -198,44 +254,51 @@ func fromDomain(raw string) string {
 	return extractDomain(addr.Address)
 }
 
-func evaluateDKIM(ctx context.Context, raw string) (result, domain string, detail string) {
+// evaluateDKIM prüft alle Signaturen. passed nennt jede Domain mit gültiger
+// Signatur, denn für DMARC genügt eine passende unter ihnen.
+func evaluateDKIM(ctx context.Context, raw string) (result, domain string, passed []string, detail string) {
 	verifs, err := dkim.VerifyWithOptions(strings.NewReader(raw), &dkim.VerifyOptions{
-		LookupTXT: func(name string) ([]string, error) { return dnsfallback.LookupTXT(ctx, name) },
+		LookupTXT: func(name string) ([]string, error) { return lookupTXT(ctx, name) },
 	})
 	if len(verifs) == 0 {
 		if err != nil {
 			switch {
 			case dkim.IsTempFail(err):
-				return "temperror", "", err.Error()
+				return "temperror", "", nil, err.Error()
 			case dkim.IsPermFail(err):
-				return "permerror", "", err.Error()
+				return "permerror", "", nil, err.Error()
 			default:
-				return "fail", "", err.Error()
+				return "fail", "", nil, err.Error()
 			}
 		}
-		return "none", "", "no signature"
+		return "none", "", nil, "no signature"
 	}
 
 	chunks := make([]string, 0, len(verifs))
+	seen := map[string]bool{}
 	for _, v := range verifs {
 		if v == nil {
 			continue
 		}
 		if v.Err == nil {
 			chunks = append(chunks, fmt.Sprintf("%s=pass", emptyFallback(v.Domain, "unknown")))
+			if d := strings.ToLower(strings.TrimSpace(v.Domain)); d != "" && !seen[d] {
+				seen[d] = true
+				passed = append(passed, d)
+			}
 		} else {
 			chunks = append(chunks, fmt.Sprintf("%s=%s", emptyFallback(v.Domain, "unknown"), v.Err.Error()))
 		}
-		if v.Err == nil {
-			return "pass", strings.ToLower(strings.TrimSpace(v.Domain)), strings.Join(chunks, ", ")
-		}
+	}
+	if len(passed) > 0 {
+		return "pass", passed[0], passed, strings.Join(chunks, ", ")
 	}
 	for _, v := range verifs {
 		if v == nil || v.Err == nil {
 			continue
 		}
 		if dkim.IsTempFail(v.Err) {
-			return "temperror", strings.ToLower(strings.TrimSpace(v.Domain)), strings.Join(chunks, ", ")
+			return "temperror", strings.ToLower(strings.TrimSpace(v.Domain)), nil, strings.Join(chunks, ", ")
 		}
 	}
 	for _, v := range verifs {
@@ -243,29 +306,25 @@ func evaluateDKIM(ctx context.Context, raw string) (result, domain string, detai
 			continue
 		}
 		if dkim.IsPermFail(v.Err) {
-			return "permerror", strings.ToLower(strings.TrimSpace(v.Domain)), strings.Join(chunks, ", ")
+			return "permerror", strings.ToLower(strings.TrimSpace(v.Domain)), nil, strings.Join(chunks, ", ")
 		}
 	}
 	for _, v := range verifs {
 		if v != nil {
-			return "fail", strings.ToLower(strings.TrimSpace(v.Domain)), strings.Join(chunks, ", ")
+			return "fail", strings.ToLower(strings.TrimSpace(v.Domain)), nil, strings.Join(chunks, ", ")
 		}
 	}
-	return "fail", "", strings.Join(chunks, ", ")
+	return "fail", "", nil, strings.Join(chunks, ", ")
 }
 
-func evaluateDMARC(ctx context.Context, fromDomain, spfResult, spfDomain, dkimResult, dkimDomain string) (string, string) {
+func evaluateDMARC(ctx context.Context, fromDomain, spfResult, spfDomain, dkimResult string, dkimDomains []string) (string, string) {
 	if strings.TrimSpace(fromDomain) == "" {
 		return "none", "missing from domain"
 	}
-	rec, err := dmarc.LookupWithOptions(fromDomain, &dmarc.LookupOptions{
-		LookupTXT: func(domain string) ([]string, error) {
-			return dnsfallback.LookupTXT(ctx, domain)
-		},
-	})
+	rec, policy, err := lookupDMARC(ctx, fromDomain)
 	if err != nil {
 		switch {
-		case err == dmarc.ErrNoPolicy:
+		case errors.Is(err, dmarc.ErrNoPolicy):
 			return "none", "no policy"
 		case dmarc.IsTempFail(err):
 			return "temperror", err.Error()
@@ -280,13 +339,39 @@ func evaluateDMARC(ctx context.Context, fromDomain, spfResult, spfDomain, dkimRe
 	}
 	dkimAligned := false
 	if dkimResult == "pass" {
-		dkimAligned = domainAligned(dkimDomain, fromDomain, rec.DKIMAlignment == dmarc.AlignmentStrict)
+		for _, d := range dkimDomains {
+			dkimAligned = dkimAligned || domainAligned(d, fromDomain, rec.DKIMAlignment == dmarc.AlignmentStrict)
+		}
 	}
-	detail := fmt.Sprintf("policy=%s spf_aligned=%t dkim_aligned=%t adkim=%s aspf=%s", rec.Policy, spfAligned, dkimAligned, rec.DKIMAlignment, rec.SPFAlignment)
+	detail := fmt.Sprintf("policy=%s spf_aligned=%t dkim_aligned=%t adkim=%s aspf=%s", policy, spfAligned, dkimAligned, rec.DKIMAlignment, rec.SPFAlignment)
 	if spfAligned || dkimAligned {
 		return "pass", detail
 	}
 	return "fail", detail
+}
+
+// lookupDMARC sucht den Eintrag der From-Domain und danach den der
+// Organisationsdomain (RFC 7489 §6.6.3). Für eine Subdomain gilt dann sp=.
+func lookupDMARC(ctx context.Context, fromDomain string) (*dmarc.Record, dmarc.Policy, error) {
+	options := &dmarc.LookupOptions{
+		LookupTXT: func(domain string) ([]string, error) { return lookupTXT(ctx, domain) },
+	}
+	rec, err := dmarc.LookupWithOptions(fromDomain, options)
+	if err == nil {
+		return rec, rec.Policy, nil
+	}
+	org := analyzer.RegistrableDomain(fromDomain)
+	if !errors.Is(err, dmarc.ErrNoPolicy) || org == "" || strings.EqualFold(org, fromDomain) {
+		return nil, "", err
+	}
+	rec, err = dmarc.LookupWithOptions(org, options)
+	if err != nil {
+		return nil, "", err
+	}
+	if rec.SubdomainPolicy != "" {
+		return rec, rec.SubdomainPolicy, nil
+	}
+	return rec, rec.Policy, nil
 }
 
 func domainAligned(authDomain, fromDomain string, strict bool) bool {
@@ -298,7 +383,7 @@ func domainAligned(authDomain, fromDomain string, strict bool) bool {
 	if strict {
 		return authDomain == fromDomain
 	}
-	return authDomain == fromDomain || strings.HasSuffix(authDomain, "."+fromDomain) || strings.HasSuffix(fromDomain, "."+authDomain)
+	return authDomain == fromDomain || analyzer.RelaxedAligned(authDomain, fromDomain)
 }
 
 func evaluateSPF(ctx context.Context, remoteIP net.IP, helo, envelopeFrom string) (result, domain string, detail string) {
@@ -309,9 +394,13 @@ func evaluateSPF(ctx context.Context, remoteIP net.IP, helo, envelopeFrom string
 	if domain == "" || remoteIP == nil {
 		return "none", domain, "missing sender domain or remote ip"
 	}
-	seen := make(map[string]struct{})
-	lookups := 0
-	res, matchedBy := checkSPFDomain(ctx, remoteIP, domain, 0, seen, &lookups)
+	// Ohne Envelope-Absender gilt postmaster@<HELO> (RFC 7208 §2.4).
+	sender := strings.ToLower(strings.Trim(strings.TrimSpace(envelopeFrom), "<>"))
+	if extractDomain(sender) == "" {
+		sender = "postmaster@" + domain
+	}
+	session := &spfSession{ip: remoteIP, sender: sender, helo: strings.TrimSpace(helo), seen: map[string]struct{}{}}
+	res, matchedBy := session.checkDomain(ctx, domain, 0)
 	detail = fmt.Sprintf("domain=%s mechanism=%s", domain, emptyFallback(matchedBy, "none"))
 	return res, domain, detail
 }
@@ -321,7 +410,16 @@ func evaluateSPF(ctx context.Context, remoteIP net.IP, helo, envelopeFrom string
 // level, which is why it lives in a counter passed down rather than in depth.
 const spfLookupBudget = 10
 
-func checkSPFDomain(ctx context.Context, remoteIP net.IP, domain string, depth int, seen map[string]struct{}, lookups *int) (string, string) {
+// spfSession hält die Werte, die für die ganze Auswertung gelten.
+type spfSession struct {
+	ip      net.IP
+	sender  string
+	helo    string
+	seen    map[string]struct{}
+	lookups int
+}
+
+func (s *spfSession) checkDomain(ctx context.Context, domain string, depth int) (string, string) {
 	if depth > 10 {
 		return "permerror", "depth-limit"
 	}
@@ -329,11 +427,11 @@ func checkSPFDomain(ctx context.Context, remoteIP net.IP, domain string, depth i
 	if domain == "" {
 		return "none", "empty-domain"
 	}
-	if _, ok := seen[domain]; ok {
+	if _, ok := s.seen[domain]; ok {
 		return "permerror", "loop-detected"
 	}
-	seen[domain] = struct{}{}
-	defer delete(seen, domain)
+	s.seen[domain] = struct{}{}
+	defer delete(s.seen, domain)
 
 	record, recErr := lookupSPFRecord(ctx, domain)
 	if recErr == "none" {
@@ -364,7 +462,9 @@ func checkSPFDomain(ctx context.Context, remoteIP net.IP, domain string, depth i
 		if strings.HasPrefix(strings.ToLower(tok), "exp=") {
 			continue
 		}
-		if strings.Contains(tok, "=") {
+		// Unbekannte Modifier werden übergangen. Ein "=" hinter dem Namen kann
+		// auch ein Trennzeichen in einem Makro sein.
+		if spfModifier.MatchString(tok) {
 			continue
 		}
 
@@ -373,7 +473,7 @@ func checkSPFDomain(ctx context.Context, remoteIP net.IP, domain string, depth i
 			qualifier = tok[0]
 			tok = tok[1:]
 		}
-		matched, errRes := matchSPFMechanism(ctx, remoteIP, domain, tok, depth, seen, lookups)
+		matched, errRes := s.match(ctx, domain, tok, depth)
 		if errRes != "" {
 			return errRes, nameOrToken(tok)
 		}
@@ -384,11 +484,15 @@ func checkSPFDomain(ctx context.Context, remoteIP net.IP, domain string, depth i
 
 	if redirect != "" {
 		// redirect= counts against the same budget (RFC 7208 §4.6.4).
-		*lookups++
-		if *lookups > spfLookupBudget {
+		s.lookups++
+		if s.lookups > spfLookupBudget {
 			return "permerror", "lookup-limit"
 		}
-		res, mech := checkSPFDomain(ctx, remoteIP, redirect, depth+1, seen, lookups)
+		target, ok := s.expand(redirect, domain)
+		if !ok {
+			return "permerror", "redirect"
+		}
+		res, mech := s.checkDomain(ctx, target, depth+1)
 		if mech == "" {
 			mech = "redirect"
 		}
@@ -398,7 +502,7 @@ func checkSPFDomain(ctx context.Context, remoteIP net.IP, domain string, depth i
 }
 
 func lookupSPFRecord(ctx context.Context, domain string) (record string, status string) {
-	txts, err := dnsfallback.LookupTXT(ctx, domain)
+	txts, err := lookupTXT(ctx, domain)
 	if err != nil {
 		if dnsErr, ok := err.(*net.DNSError); ok && dnsErr.IsNotFound {
 			return "", "none"
@@ -422,8 +526,12 @@ func lookupSPFRecord(ctx context.Context, domain string) (record string, status 
 	return "", "none"
 }
 
-func matchSPFMechanism(ctx context.Context, remoteIP net.IP, currentDomain, mechanism string, depth int, seen map[string]struct{}, lookups *int) (bool, string) {
-	name, value, cidr := parseSPFMechanism(mechanism)
+func (s *spfSession) match(ctx context.Context, currentDomain, mechanism string, depth int) (bool, string) {
+	remoteIP := s.ip
+	name, value, cidr4, cidr6, ok := parseSPFMechanism(mechanism)
+	if !ok {
+		return false, "permerror"
+	}
 
 	// RFC 7208 §4.6.4: include, a, mx, ptr and exists each cost one DNS lookup,
 	// and at most ten are allowed across the whole evaluation. Receivers enforce
@@ -432,10 +540,15 @@ func matchSPFMechanism(ctx context.Context, remoteIP net.IP, currentDomain, mech
 	// chain of includes and reported a pass.
 	switch name {
 	case "include", "a", "mx", "ptr", "exists":
-		*lookups++
-		if *lookups > spfLookupBudget {
+		s.lookups++
+		if s.lookups > spfLookupBudget {
 			return false, "permerror"
 		}
+		expanded, ok := s.expand(value, currentDomain)
+		if !ok {
+			return false, "permerror"
+		}
+		value = expanded
 	}
 
 	switch name {
@@ -445,7 +558,7 @@ func matchSPFMechanism(ctx context.Context, remoteIP net.IP, currentDomain, mech
 		if value == "" {
 			return false, "permerror"
 		}
-		res, _ := checkSPFDomain(ctx, remoteIP, value, depth+1, seen, lookups)
+		res, _ := s.checkDomain(ctx, value, depth+1)
 		if res == "pass" {
 			return true, ""
 		}
@@ -453,28 +566,27 @@ func matchSPFMechanism(ctx context.Context, remoteIP net.IP, currentDomain, mech
 			return false, res
 		}
 		return false, ""
-	case "ip4":
-		return ipMatchesWithOptionalCIDR(remoteIP, net.ParseIP(value), normalizeCIDR(cidr, 32)), ""
-	case "ip6":
-		return ipMatchesWithOptionalCIDR(remoteIP, net.ParseIP(value), normalizeCIDR(cidr, 128)), ""
+	case "ip4", "ip6":
+		return ipMatchesCIDR(remoteIP, net.ParseIP(value), cidr4, cidr6), ""
 	case "a":
 		target := value
 		if target == "" {
 			target = currentDomain
 		}
-		return hostResolvesToIP(ctx, target, remoteIP, cidr)
+		return hostResolvesToIP(ctx, target, remoteIP, cidr4, cidr6)
 	case "mx":
 		target := value
 		if target == "" {
 			target = currentDomain
 		}
-		return mxResolvesToIP(ctx, target, remoteIP, cidr)
+		return mxResolvesToIP(ctx, target, remoteIP, cidr4, cidr6)
 	case "exists":
 		target := value
 		if target == "" {
 			target = currentDomain
 		}
-		ips, err := net.DefaultResolver.LookupHost(ctx, target)
+		// RFC 7208 §5.7: exists fragt nach A-Einträgen, auch bei IPv6-Absendern.
+		ips, err := authResolver.LookupIP(ctx, "ip4", target)
 		if err != nil {
 			// IsTemporary alone misses timeouts and non-DNSError failures, both of
 			// which are lookup failures rather than an absent record.
@@ -496,7 +608,7 @@ func matchSPFMechanism(ctx context.Context, remoteIP net.IP, currentDomain, mech
 		if target == "" {
 			return false, ""
 		}
-		ptrs, err := net.DefaultResolver.LookupAddr(ctx, remoteIP.String())
+		ptrs, err := authResolver.LookupAddr(ctx, remoteIP.String())
 		if err != nil {
 			if analyzer.DNSLookupFailed(err) {
 				return false, "temperror"
@@ -511,7 +623,7 @@ func matchSPFMechanism(ctx context.Context, remoteIP net.IP, currentDomain, mech
 			// RFC 7208 §5.5 requires the PTR name to resolve back to the
 			// connecting IP; without that check anyone who controls the reverse
 			// zone of their own address could claim any domain.
-			if matched, errRes := hostResolvesToIP(ctx, host, remoteIP, -1); matched {
+			if matched, errRes := hostResolvesToIP(ctx, host, remoteIP, 32, 128); matched {
 				return true, ""
 			} else if errRes != "" {
 				return false, errRes
@@ -540,34 +652,13 @@ func ptrNameUnderDomain(host, domain string) bool {
 	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
-func parseSPFMechanism(mech string) (name, value string, cidr int) {
-	cidr = -1
-	raw := strings.TrimSpace(mech)
-	if i := strings.Index(raw, ":"); i >= 0 {
-		name = strings.ToLower(strings.TrimSpace(raw[:i]))
-		value = strings.TrimSpace(raw[i+1:])
-	} else {
-		name = strings.ToLower(raw)
-	}
-	if j := strings.Index(name, "/"); j >= 0 {
-		cidr = parseCIDRBits(name[j+1:])
-		name = strings.TrimSpace(name[:j])
-	}
-	if slash := strings.Index(value, "/"); slash >= 0 {
-		rawCIDR := strings.TrimSpace(value[slash+1:])
-		value = value[:slash]
-		cidr = parseCIDRBits(rawCIDR)
-	}
-	return name, value, cidr
-}
-
 // hostResolvesToIP reports whether host resolves to an address matching
 // remoteIP. The second return value is "temperror" when the lookup could not be
 // answered at all: RFC 7208 §4.4 requires SPF evaluation to stop there instead
 // of treating the mechanism as "no match". Without it a resolver outage lets a
 // trailing `-all` turn a perfectly correct record into a hard fail.
-func hostResolvesToIP(ctx context.Context, host string, remoteIP net.IP, cidr int) (bool, string) {
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+func hostResolvesToIP(ctx context.Context, host string, remoteIP net.IP, cidr4, cidr6 int) (bool, string) {
+	addrs, err := authResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		if analyzer.DNSLookupFailed(err) {
 			return false, "temperror"
@@ -575,7 +666,7 @@ func hostResolvesToIP(ctx context.Context, host string, remoteIP net.IP, cidr in
 		return false, ""
 	}
 	for _, a := range addrs {
-		if ipMatchesWithOptionalCIDR(remoteIP, a.IP, cidr) {
+		if ipMatchesCIDR(remoteIP, a.IP, cidr4, cidr6) {
 			return true, ""
 		}
 	}
@@ -585,8 +676,8 @@ func hostResolvesToIP(ctx context.Context, host string, remoteIP net.IP, cidr in
 // mxResolvesToIP reports whether any MX host of domain resolves to remoteIP.
 // Like hostResolvesToIP it surfaces "temperror" for a lookup that failed —
 // both for the MX query itself and for the address lookup of each MX host.
-func mxResolvesToIP(ctx context.Context, domain string, remoteIP net.IP, cidr int) (bool, string) {
-	mxs, err := net.DefaultResolver.LookupMX(ctx, domain)
+func mxResolvesToIP(ctx context.Context, domain string, remoteIP net.IP, cidr4, cidr6 int) (bool, string) {
+	mxs, err := authResolver.LookupMX(ctx, domain)
 	if err != nil {
 		if analyzer.DNSLookupFailed(err) {
 			return false, "temperror"
@@ -602,7 +693,7 @@ func mxResolvesToIP(ctx context.Context, domain string, remoteIP net.IP, cidr in
 	deferred := ""
 	for _, mx := range mxs {
 		host := strings.TrimSuffix(mx.Host, ".")
-		matched, errRes := hostResolvesToIP(ctx, host, remoteIP, cidr)
+		matched, errRes := hostResolvesToIP(ctx, host, remoteIP, cidr4, cidr6)
 		if matched {
 			return true, ""
 		}
@@ -611,31 +702,6 @@ func mxResolvesToIP(ctx context.Context, domain string, remoteIP net.IP, cidr in
 		}
 	}
 	return false, deferred
-}
-
-func ipMatchesWithOptionalCIDR(remoteIP, candidate net.IP, cidr int) bool {
-	if remoteIP == nil || candidate == nil {
-		return false
-	}
-	if cidr < 0 {
-		return remoteIP.Equal(candidate)
-	}
-	bits := 128
-	base := candidate
-	check := remoteIP
-	if candidate.To4() != nil && remoteIP.To4() != nil {
-		bits = 32
-		base = candidate.To4()
-		check = remoteIP.To4()
-	}
-	if cidr > bits {
-		return false
-	}
-	mask := net.CIDRMask(cidr, bits)
-	if mask == nil {
-		return false
-	}
-	return base.Mask(mask).Equal(check.Mask(mask))
 }
 
 func qualifierToResult(q byte) string {
@@ -665,14 +731,6 @@ func extractDomain(v string) string {
 	return strings.ToLower(strings.TrimSpace(v[at+1:]))
 }
 
-func parseCIDRBits(v string) int {
-	i, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return -1
-	}
-	return i
-}
-
 func nameOrToken(token string) string {
 	token = strings.TrimSpace(token)
 	if token == "" {
@@ -685,13 +743,6 @@ func nameOrToken(token string) string {
 		return strings.ToLower(strings.TrimSpace(token[:i]))
 	}
 	return strings.ToLower(token)
-}
-
-func normalizeCIDR(cidr int, bits int) int {
-	if cidr < 0 {
-		return bits
-	}
-	return cidr
 }
 
 func emptyFallback(v, fallback string) string {
@@ -720,7 +771,12 @@ func stripReceiverHeaders(raw, host string) (clean string, tls bool) {
 	}
 	kept := make([]string, 0, len(blocks))
 	droppedReceived := false
-	for _, b := range blocks {
+	ownReceived := func(block string) bool {
+		name, value, _ := strings.Cut(block, ":")
+		return strings.EqualFold(strings.TrimSpace(name), "received") &&
+			strings.Contains(strings.Join(strings.Fields(value), " "), " by "+host+" with ")
+	}
+	for i, b := range blocks {
 		name, value, _ := strings.Cut(b, ":")
 		lname := strings.ToLower(strings.TrimSpace(name))
 		flat := strings.Join(strings.Fields(value), " ")
@@ -732,8 +788,12 @@ func stripReceiverHeaders(raw, host string) (clean string, tls bool) {
 			drop = strings.HasPrefix(flat, host+";")
 		case lname == "received-spf":
 			drop = strings.Contains(flat, "receiver="+host)
+		case lname == "return-path":
+			// Unser Return-Path steht direkt über unserer Received-Zeile; einen
+			// mitgebrachten Return-Path des Absenders behält die Nachricht.
+			drop = !droppedReceived && i+1 < len(blocks) && ownReceived(blocks[i+1])
 		case lname == "received" && !droppedReceived:
-			if strings.Contains(flat, " by "+host+" with ") {
+			if ownReceived(b) {
 				drop, droppedReceived = true, true
 				tls = strings.Contains(strings.ToLower(flat), " with esmtps")
 			}
