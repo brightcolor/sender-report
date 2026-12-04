@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-04
+## [1.46.1] - 2026-12-04
 
 ### Fixed
 - **Eine Domain ohne Empfangsmöglichkeit kostet jetzt wirklich einmal Punkte.** In 1.46.0 zogen
