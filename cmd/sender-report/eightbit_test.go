@@ -33,7 +33,7 @@ func TestReceiverHeadersKeepEightBitBytes(t *testing.T) {
 	const host = "mx.sender.test"
 	rm := smtp.ReceivedMail{RemoteIP: "203.0.113.5", HELO: "mail.example.org", MailFrom: "a@example.org", RcptTo: "x@mx.sender.test"}
 	for _, original := range []string{latin1Message, utf8Message} {
-		enriched := prependHeaders(original, []string{buildReceivedHeader(host, rm), "X-Sender-Report-DKIM-Detail: none"})
+		enriched := prependHeaders(original, []string{buildReceivedHeader(host, rm, ""), "X-Sender-Report-DKIM-Detail: none"})
 		if !strings.HasSuffix(enriched, original[strings.Index(original, "From:"):]) {
 			t.Errorf("prependHeaders changed the message: %q", enriched)
 		}

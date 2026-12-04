@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Fixed
+- **SpamAssassin meldet `RDNS_NONE` nur noch für Adressen ohne passenden Reverse-DNS-Namen.** Die
+  `Received`-Zeile des Empfängers nennt jetzt den Namen aus dem PTR-Eintrag, wenn er wieder auf
+  dieselbe IP-Adresse zeigt: `from <HELO> (<Name> [<IP>])`. Das Semikolon steht vor dem Datum
+  (RFC 5321). Die Zeitgrenze der Abfrage setzt `RECEIVED_RDNS_TIMEOUT` (Vorgabe `3s`).
+
 ## [1.45.5] - 2026-12-04
 
 ### Fixed

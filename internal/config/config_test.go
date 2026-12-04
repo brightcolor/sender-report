@@ -633,3 +633,22 @@ func TestLoadSpamAssassinWarnRatio(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadReceivedRDNSTimeout(t *testing.T) {
+	t.Setenv("SMTP_DOMAIN", "example.test")
+	cfg, err := Load()
+	if err != nil || cfg.ReceivedRDNSTimeout != 3*time.Second {
+		t.Fatalf("Vorgabe: %s, %v", cfg.ReceivedRDNSTimeout, err)
+	}
+	t.Setenv("RECEIVED_RDNS_TIMEOUT", "750ms")
+	cfg, err = Load()
+	if err != nil || cfg.ReceivedRDNSTimeout != 750*time.Millisecond {
+		t.Fatalf("750ms: %s, %v", cfg.ReceivedRDNSTimeout, err)
+	}
+	for value, want := range map[string]string{"100ms": "outside", "1m": "outside", "bald": "not a duration"} {
+		t.Setenv("RECEIVED_RDNS_TIMEOUT", value)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "RECEIVED_RDNS_TIMEOUT") {
+			t.Errorf("%q: %v", value, err)
+		}
+	}
+}

@@ -46,6 +46,9 @@ type Config struct {
 	// missing. Empty turns the fallback off.
 	DNSFallbackResolvers []string
 	DNSFallbackTimeout   time.Duration
+	// RECEIVED_RDNS_TIMEOUT — how long the reverse lookup of a sending address
+	// for the Received: line may take.
+	ReceivedRDNSTimeout time.Duration
 	// Group C — opt-in third-party reputation checks (contact external services
 	// with the sender/link domain; off by default for privacy).
 	EnableDomainAge          bool
@@ -330,6 +333,9 @@ func Load() (Config, error) {
 	if err := loadDNSFallback(&cfg); err != nil {
 		return cfg, err
 	}
+	if err := loadReceivedRDNSTimeout(&cfg); err != nil {
+		return cfg, err
+	}
 	if !slices.Contains(UIThemes, cfg.UIDefaultTheme) {
 		return cfg, fmt.Errorf("UI_DEFAULT_THEME=%q is not a display option of the web interface; set it to one of %s, or remove it to follow the visitor's system setting", cfg.UIDefaultTheme, strings.Join(UIThemes, ", "))
 	}
@@ -377,6 +383,27 @@ func loadDNSFallback(cfg *Config) error {
 	}
 	cfg.DNSFallbackResolvers = resolvers
 	cfg.DNSFallbackTimeout = timeout
+	return nil
+}
+
+// Default and bounds of RECEIVED_RDNS_TIMEOUT. The lookup runs while the
+// sending server waits for the answer to DATA, hence the upper bound.
+const (
+	DefaultReceivedRDNSTimeout = 3 * time.Second
+	MinReceivedRDNSTimeout     = 500 * time.Millisecond
+	MaxReceivedRDNSTimeout     = 10 * time.Second
+)
+
+// loadReceivedRDNSTimeout reads and checks RECEIVED_RDNS_TIMEOUT.
+func loadReceivedRDNSTimeout(cfg *Config) error {
+	timeout, err := getEnvDurationChecked("RECEIVED_RDNS_TIMEOUT", DefaultReceivedRDNSTimeout)
+	if err != nil {
+		return err
+	}
+	if timeout < MinReceivedRDNSTimeout || timeout > MaxReceivedRDNSTimeout {
+		return fmt.Errorf("RECEIVED_RDNS_TIMEOUT=%s is outside %s to %s; it sets how long the reverse lookup of a sending address for the Received line may take; remove it to use %s", FormatDuration(timeout), FormatDuration(MinReceivedRDNSTimeout), FormatDuration(MaxReceivedRDNSTimeout), FormatDuration(DefaultReceivedRDNSTimeout))
+	}
+	cfg.ReceivedRDNSTimeout = timeout
 	return nil
 }
 

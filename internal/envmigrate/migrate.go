@@ -89,6 +89,7 @@ var All = []VarDef{
 	{Key: "RBL_PROVIDERS", Default: "zen.spamhaus.org,bl.spamcop.net,b.barracudacentral.org,psbl.surriel.com,dnsbl.dronebl.org,bl.blocklist.de", Comment: "Comma-separated list of RBL zones"},
 	{Key: "DNS_FALLBACK_RESOLVERS", Default: "1.1.1.1,8.8.8.8,9.9.9.9", Comment: "External resolvers asked for a TXT record (DKIM key, SPF, DMARC) the local resolver cannot find; 'none' turns it off. They see the queried domain names"},
 	{Key: "DNS_FALLBACK_TIMEOUT", Default: "2s", Comment: "How long each external resolver gets to answer (500ms to 10s)"},
+	{Key: "RECEIVED_RDNS_TIMEOUT", Default: "3s", Comment: "How long the reverse lookup of a sending address for the Received line may take (500ms to 10s)"},
 	{Key: "ENABLE_DOMAIN_AGE", Default: "false", Comment: "Opt-in: domain registration age via RDAP (third-party rdap.org)"},
 	{Key: "ENABLE_DOMAIN_BLOCKLIST", Default: "false", Comment: "Opt-in: sender/link domains against domain/URI blocklists (third-party)"},
 	{Key: "DOMAIN_BLOCKLIST_PROVIDERS", Default: "dbl.spamhaus.org,multi.uribl.com", Comment: "Comma-separated domain/URI blocklist zones"},
