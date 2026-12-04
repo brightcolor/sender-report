@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-04
+## [1.45.7] - 2026-12-04
 
 ### Fixed
 - **`Return-Path` steht jetzt in jeder empfangenen Mail.** Der Empfänger schreibt ihn wie eine
