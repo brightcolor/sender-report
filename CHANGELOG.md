@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-04
+## [1.45.6] - 2026-12-04
 
 ### Fixed
 - **SpamAssassin meldet `RDNS_NONE` nur noch für Adressen ohne passenden Reverse-DNS-Namen.** Die
