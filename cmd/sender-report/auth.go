@@ -36,7 +36,7 @@ func enrichWithReceiverAuthHeaders(ctx context.Context, cfg config.Config, rm sm
 	authHeader := buildAuthenticationResultsHeader(cfg.SMTPDomain, res)
 	receivedSPF := buildReceivedSPFHeader(cfg.SMTPDomain, rm, res.SPFResult)
 	detailHeaders := []string{
-		buildReceivedHeader(cfg.SMTPDomain, rm),
+		receivedHeaderFor(ctx, cfg, rm),
 		authHeader,
 		receivedSPF,
 		"X-Sender-Report-SPF-Detail: " + safeAuthValue(emptyFallback(res.SPFDetail, "none")),
@@ -102,7 +102,10 @@ func buildAuthenticationResultsHeader(authServID string, res authResults) string
 //
 // Writing it also makes the TLS state of the delivery a fact rather than
 // something guessed out of other people's Received lines.
-func buildReceivedHeader(receiver string, rm smtp.ReceivedMail) string {
+//
+// The peer reads "<helo> (<rdns> [<ip>])", or "<helo> ([<ip>])" without a
+// confirmed reverse name, and the semicolon stands in front of the date.
+func buildReceivedHeader(receiver string, rm smtp.ReceivedMail, rdns string) string {
 	if strings.TrimSpace(receiver) == "" {
 		receiver = "sender-report.local"
 	}
@@ -111,13 +114,16 @@ func buildReceivedHeader(receiver string, rm smtp.ReceivedMail) string {
 		proto = "ESMTPS"
 	}
 	helo := safeAuthValue(emptyFallback(rm.HELO, "unknown"))
-	ip := safeAuthValue(emptyFallback(rm.RemoteIP, "unknown"))
+	peer := "[" + safeAuthValue(emptyFallback(rm.RemoteIP, "unknown")) + "]"
+	if rdns != "" {
+		peer = rdns + " " + peer
+	}
 	for_ := ""
 	if r := strings.TrimSpace(rm.RcptTo); r != "" {
 		for_ = "\r\n\tfor <" + safeAuthValue(r) + ">"
 	}
-	return fmt.Sprintf("Received: from %s ([%s])\r\n\tby %s with %s;%s\r\n\t%s",
-		helo, ip, safeAuthValue(receiver), proto, for_, time.Now().UTC().Format(time.RFC1123Z))
+	return fmt.Sprintf("Received: from %s (%s)\r\n\tby %s with %s%s;\r\n\t%s",
+		helo, peer, safeAuthValue(receiver), proto, for_, time.Now().UTC().Format(time.RFC1123Z))
 }
 
 func buildReceivedSPFHeader(receiver string, rm smtp.ReceivedMail, spfResult string) string {

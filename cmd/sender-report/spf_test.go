@@ -75,7 +75,7 @@ func TestReceivedHeaderIsWritten(t *testing.T) {
 		TLS:      true,
 	}
 
-	got := buildReceivedHeader("sender.report", rm)
+	got := buildReceivedHeader("sender.report", rm, "")
 
 	for _, want := range []string{"Received: from mail.example.org", "([203.0.113.5])", "by sender.report", "ESMTPS", "abc123@mx-test.example.net"} {
 		if !strings.Contains(got, want) {
@@ -84,7 +84,7 @@ func TestReceivedHeaderIsWritten(t *testing.T) {
 	}
 
 	t.Run("plain delivery is marked ESMTP, not ESMTPS", func(t *testing.T) {
-		plain := buildReceivedHeader("sender.report", smtp.ReceivedMail{RemoteIP: "203.0.113.5", HELO: "h"})
+		plain := buildReceivedHeader("sender.report", smtp.ReceivedMail{RemoteIP: "203.0.113.5", HELO: "h"}, "")
 		if strings.Contains(plain, "ESMTPS") {
 			t.Errorf("unencrypted delivery claims TLS:\n%s", plain)
 		}
@@ -156,7 +156,7 @@ func TestStripReceiverHeadersRestoresTheOriginal(t *testing.T) {
 		"From: a@example.org\r\nSubject: Test\r\nContent-Type: text/plain\r\n\r\nHallo\r\n\r\nzweiter Absatz\r\n"
 	rm := smtp.ReceivedMail{RemoteIP: "209.85.214.171", HELO: "mail.google.com", MailFrom: "a@example.org", RcptTo: "x@mx.sender.test", TLS: true}
 	enriched := prependHeaders(original, []string{
-		buildReceivedHeader(host, rm),
+		buildReceivedHeader(host, rm, "mail-yw1-f171.google.com"),
 		buildAuthenticationResultsHeader(host, authResults{SPFResult: "pass", DKIMResult: "none", DMARCResult: "none"}),
 		buildReceivedSPFHeader(host, rm, "pass"),
 		"X-Sender-Report-SPF-Detail: domain=example.org",
