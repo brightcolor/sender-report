@@ -20,11 +20,14 @@ func bashPath(t *testing.T) string {
 		if err != nil {
 			t.Skip("git fehlt, die Versionsskripte lassen sich hier nicht prüfen")
 		}
-		candidate := filepath.Join(filepath.Dir(filepath.Dir(git)), "bin", "bash.exe")
-		if _, err := os.Stat(candidate); err != nil {
-			t.Skip("die Bash aus Git for Windows fehlt, die Versionsskripte lassen sich hier nicht prüfen")
+		// git.exe liegt je nach PATH in cmd/, bin/ oder mingw64/bin/.
+		for dir := filepath.Dir(git); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			candidate := filepath.Join(dir, "bin", "bash.exe")
+			if _, err := os.Stat(candidate); err == nil && !strings.Contains(strings.ToLower(candidate), "system32") {
+				return candidate
+			}
 		}
-		return candidate
+		t.Skip("die Bash aus Git for Windows fehlt, die Versionsskripte lassen sich hier nicht prüfen")
 	}
 	p, err := exec.LookPath("bash")
 	if err != nil {
