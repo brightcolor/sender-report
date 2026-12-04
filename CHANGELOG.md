@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-04
+
+### Fixed
+- **Mails mit Umlauten im 8-Bit-Text bestehen die DKIM-Prüfung.** Der SMTP-Empfang bietet jetzt
+  `8BITMIME` (RFC 6152) an. Bisher kodierte der sendende Server solchen Text nach dem Signieren
+  in `quoted-printable` um, und der Bericht meldete „DKIM-Body-Hash stimmt nicht“. `MAIL FROM`
+  mit einem anderen `BODY`-Wert als `7BIT` oder `8BITMIME` wird mit 501 abgelehnt.
+- Verschlüsselte Berichte bewahren auch Zeichen außerhalb von UTF-8 (etwa ISO-8859-1) Byte für
+  Byte, für die Neuprüfung und den Download des Quelltexts.
+
 ## [1.45.4] - 2026-12-04
 
 ### Changed

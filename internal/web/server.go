@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brightcolor/sender-report/internal/analyzer"
 	"github.com/brightcolor/sender-report/internal/config"
@@ -1599,8 +1600,11 @@ func (s *Server) recheckPersistAPI(w http.ResponseWriter, r *http.Request) {
 		PayloadEnc string              `json:"payload_enc"`
 		Checks     []model.CheckResult `json:"checks"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&body); err != nil {
-		jsonResp(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+	// The payload holds the message source, for 8-bit text outside UTF-8 a second
+	// time as base64, so the limit follows MAX_MESSAGE_BYTES.
+	persistLimit := s.cfg.MaxMessageBytes*6 + 1024*1024
+	if err := json.NewDecoder(io.LimitReader(r.Body, persistLimit)).Decode(&body); err != nil {
+		jsonResp(w, http.StatusBadRequest, map[string]string{"error": "Der neu verschlüsselte Bericht ließ sich nicht lesen oder ist zu groß. Laden Sie den Bericht neu und wiederholen Sie die Prüfung."})
 		return
 	}
 	// Validate the new ciphertext is a real sealed blob ("MPE1" magic) before storing.
@@ -1677,13 +1681,29 @@ func (s *Server) reanalyzeAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		RawSource string `json:"raw_source"`
-		RemoteIP  string `json:"remote_ip"`
-		HELO      string `json:"helo"`
-		SMTPFrom  string `json:"smtp_from"`
+		// RawSourceB64 carries a source that is no valid UTF-8, byte for byte.
+		RawSourceB64 string `json:"raw_source_b64"`
+		RemoteIP     string `json:"remote_ip"`
+		HELO         string `json:"helo"`
+		SMTPFrom     string `json:"smtp_from"`
 	}
-	limit := s.cfg.MaxMessageBytes + 64*1024
-	if err := json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(&body); err != nil || strings.TrimSpace(body.RawSource) == "" {
-		jsonResp(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+	// Base64 and JSON escaping make the request larger than the message.
+	limit := s.cfg.MaxMessageBytes*3/2 + 64*1024
+	if err := json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(&body); err != nil {
+		jsonResp(w, http.StatusBadRequest, map[string]string{"error": "Die Anfrage zur Neuprüfung ließ sich nicht lesen. Laden Sie den Bericht neu und versuchen Sie es erneut."})
+		return
+	}
+	raw := body.RawSource
+	if body.RawSourceB64 != "" {
+		exact, err := base64.StdEncoding.DecodeString(body.RawSourceB64)
+		if err != nil {
+			jsonResp(w, http.StatusBadRequest, map[string]string{"error": "Der Quelltext in raw_source_b64 ist kein gültiges Base64. Laden Sie den Bericht neu und versuchen Sie es erneut."})
+			return
+		}
+		raw = string(exact)
+	}
+	if strings.TrimSpace(raw) == "" {
+		jsonResp(w, http.StatusBadRequest, map[string]string{"error": "Die Anfrage enthält keinen Quelltext. Öffnen Sie den Bericht über Ihren Direktlink und versuchen Sie es erneut."})
 		return
 	}
 	// Die Neuprüfung fragt viele DNS-Server nacheinander und braucht mehr Zeit als
@@ -1693,7 +1713,6 @@ func (s *Server) reanalyzeAPI(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(ctx, reanalyzeTimeout)
 	defer cancel()
 
-	raw := body.RawSource
 	if s.reverify != nil {
 		raw = s.reverify(ctx, body.RemoteIP, body.HELO, body.SMTPFrom, mb.Address, false, raw)
 	}
@@ -1708,11 +1727,15 @@ func (s *Server) reanalyzeAPI(w http.ResponseWriter, r *http.Request) {
 		EnableBrokenLinks:     mb.CheckBrokenLinks,
 	})
 	head, _, _ := strings.Cut(strings.ReplaceAll(raw, "\r\n", "\n"), "\n\n")
-	jsonResp(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"report":       report,
 		"raw_source":   raw,
 		"header_block": strings.ReplaceAll(head, "\n", "\r\n"),
-	})
+	}
+	if !utf8.ValidString(raw) {
+		out["raw_source_b64"] = base64.StdEncoding.EncodeToString([]byte(raw))
+	}
+	jsonResp(w, http.StatusOK, out)
 }
 
 // reanalyzeTimeout begrenzt die Neuprüfung. Sie entspricht der Zeit, die der

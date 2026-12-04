@@ -131,6 +131,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		case strings.HasPrefix(upper, "EHLO ") || strings.HasPrefix(upper, "HELO "):
 			helo = strings.TrimSpace(line[5:])
 			writeLine(conn, "250-"+s.Domain)
+			// RFC 6152: without this a sender with 8-bit text has to re-encode the
+			// body after signing it, and the DKIM body hash no longer matches.
+			writeLine(conn, "250-8BITMIME")
 			if s.TLSConfig != nil && !isTLS {
 				writeLine(conn, "250-STARTTLS")
 			}
@@ -160,6 +163,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			rcptTo = nil
 
 		case strings.HasPrefix(upper, "MAIL FROM:"):
+			if value, ok := unsupportedBodyType(line[len("MAIL FROM:"):]); ok {
+				writeLine(conn, "501 5.5.4 BODY="+value+" wird nicht unterstützt. Bitte BODY=8BITMIME oder BODY=7BIT senden oder den Parameter weglassen.")
+				continue
+			}
 			mailFrom = extractSMTPPath(line[len("MAIL FROM:"):])
 			rcptTo = rcptTo[:0]
 			writeLine(conn, "250 2.1.0 OK")
@@ -226,6 +233,35 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 func writeLine(w io.Writer, line string) {
 	_, _ = io.WriteString(w, line+"\r\n")
+}
+
+// unsupportedBodyType reads the parameters behind the path of a MAIL command and
+// reports a BODY value other than 7BIT and 8BITMIME (RFC 6152). The value comes
+// back shortened and limited to printable ASCII, so it can be quoted in a reply.
+func unsupportedBodyType(arg string) (string, bool) {
+	arg = strings.TrimSpace(arg)
+	if strings.HasPrefix(arg, "<") {
+		_, arg, _ = strings.Cut(arg, ">")
+	} else {
+		_, arg, _ = strings.Cut(arg, " ")
+	}
+	for _, param := range strings.Fields(arg) {
+		name, value, _ := strings.Cut(param, "=")
+		if !strings.EqualFold(name, "BODY") || strings.EqualFold(value, "7BIT") || strings.EqualFold(value, "8BITMIME") {
+			continue
+		}
+		value = strings.Map(func(r rune) rune {
+			if r < '!' || r > '~' {
+				return -1
+			}
+			return r
+		}, value)
+		if len(value) > 32 {
+			value = value[:32]
+		}
+		return value, true
+	}
+	return "", false
 }
 
 func extractSMTPPath(s string) string {

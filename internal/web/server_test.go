@@ -5,6 +5,7 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -605,6 +606,56 @@ func TestReportShowsSpamAssassinRules(t *testing.T) {
 	}
 	if strings.Contains(body, "<dt>sym:") || strings.Contains(body, "sym:MISSING_SUBJECT</dt>") {
 		t.Error("die Rohdaten führen die Regeln ein zweites Mal auf")
+	}
+}
+
+// Ein Quelltext mit Bytes außerhalb von UTF-8 kommt als raw_source_b64 an und
+// geht Byte für Byte in die Neuprüfung und zurück an den Browser.
+func TestReanalyzeKeepsEightBitBytes(t *testing.T) {
+	restoreWD := chdirToRepoRoot(t)
+	defer restoreWD()
+
+	srv, st, mb, _, _ := prepareWebTestFixture(t)
+	msg, err := st.SaveMessage(context.Background(), model.Message{
+		MailboxID: mb.ID, RCPTTo: mb.Address, ReceivedAt: time.Now().UTC(), RawSource: "[encrypted]",
+	})
+	if err != nil {
+		t.Fatalf("save message: %v", err)
+	}
+	srv.payloadLimiter = ratelimit.New(time.Minute, 100)
+	var checked string
+	srv.SetAuthReverifier(func(_ context.Context, _, _, _, _ string, _ bool, raw string) string {
+		checked = raw
+		return raw
+	})
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/reanalyze/"+mb.Token+"/"+messageReference(mb.Token, msg.ID), strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		return rr
+	}
+	const raw = "From: a@example.org\r\nSubject: Test\r\n\r\nGr\xfc\xdfe\r\n"
+	rr := post(`{"raw_source_b64":"` + base64.StdEncoding.EncodeToString([]byte(raw)) + `"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("Status %d: %s", rr.Code, rr.Body.String())
+	}
+	if checked != raw {
+		t.Errorf("die Neuprüfung bekam veränderte Bytes: %q", checked)
+	}
+	var out struct {
+		RawSourceB64 string `json:"raw_source_b64"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("Antwort lesbar: %v", err)
+	}
+	if back, err := base64.StdEncoding.DecodeString(out.RawSourceB64); err != nil || string(back) != raw {
+		t.Errorf("die Antwort liefert die Bytes nicht zurück: %v %q", err, back)
+	}
+
+	rr = post(`{"raw_source_b64":"kein base64!"}`)
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "Quelltext") {
+		t.Errorf("unlesbares raw_source_b64: Status %d %s", rr.Code, rr.Body.String())
 	}
 }
 

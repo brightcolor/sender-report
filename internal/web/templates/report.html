@@ -2022,13 +2022,14 @@ async function reanalyzeAll() {
   recheckToast(LANG==='en' ? 'Querying DNS again and recalculating …' : 'DNS wird neu abgefragt, die Bewertung wird erneuert …');
   try {
     var res;
+    var request = { remote_ip: DEC_PAYLOAD.remote_ip || '', helo: DEC_PAYLOAD.helo || '', smtp_from: DEC_PAYLOAD.smtp_from || '' };
+    // A source with bytes outside UTF-8 travels as base64, so DKIM checks the original.
+    if (DEC_PAYLOAD.raw_source_b64) request.raw_source_b64 = DEC_PAYLOAD.raw_source_b64;
+    else request.raw_source = DEC_PAYLOAD.raw_source;
     try {
       res = await fetch('/api/reanalyze/' + TOKEN + '/' + MSGREF, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
-        body: JSON.stringify({
-          raw_source: DEC_PAYLOAD.raw_source, remote_ip: DEC_PAYLOAD.remote_ip || '',
-          helo: DEC_PAYLOAD.helo || '', smtp_from: DEC_PAYLOAD.smtp_from || ''
-        })
+        body: JSON.stringify(request)
       });
     } catch (netErr) { throw { status: 0 }; }
     if (!res.ok) throw { status: res.status };
@@ -2037,7 +2038,11 @@ async function reanalyzeAll() {
     var fresh = data.report || {};
     fresh.id = old.id; fresh.message_id = old.message_id; fresh.created_at = old.created_at;
     DEC_PAYLOAD.report = fresh;
-    DEC_PAYLOAD.raw_source = data.raw_source || DEC_PAYLOAD.raw_source;
+    if (data.raw_source) {
+      DEC_PAYLOAD.raw_source = data.raw_source;
+      if (data.raw_source_b64) DEC_PAYLOAD.raw_source_b64 = data.raw_source_b64;
+      else delete DEC_PAYLOAD.raw_source_b64;
+    }
     DEC_PAYLOAD.header_block = data.header_block || DEC_PAYLOAD.header_block;
     showDecrypted(DEC_PAYLOAD, DEC_SECRET);
     var before = typeof old.score === 'number' ? fmtScore(old.score) : '?';
@@ -2148,13 +2153,22 @@ function updateHeroScore(score, label) {
 // sees the plaintext, so exports are generated in the browser from DEC_PAYLOAD).
 function srDownloadText(filename, text, mime) {
   try {
-    var blob = new Blob([text != null ? text : ''], { type: (mime || 'text/plain') + ';charset=utf-8' });
+    // Bytes (a Uint8Array) are saved as they are; only strings are UTF-8 text.
+    var charset = text instanceof Uint8Array ? '' : ';charset=utf-8';
+    var blob = new Blob([text != null ? text : ''], { type: (mime || 'text/plain') + charset });
     var url  = URL.createObjectURL(blob);
     var a    = document.createElement('a');
     a.href = url; a.download = filename;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
   } catch (e) {}
+}
+// srSourceForDownload returns the exact bytes of a source outside UTF-8, else the text.
+function srSourceForDownload(payload) {
+  if (!payload.raw_source_b64) return payload.raw_source || '';
+  var binary = atob(payload.raw_source_b64), bytes = new Uint8Array(binary.length);
+  for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
 function setupDownloadButtons() {
   var base = 'sender-report';
@@ -2163,7 +2177,7 @@ function setupDownloadButtons() {
       if (!DEC_PAYLOAD) return;
       var kind = btn.getAttribute('data-dl');
       if (kind === 'headers')      srDownloadText(base + '-headers.txt', DEC_PAYLOAD.header_block || '', 'text/plain');
-      else if (kind === 'source')  srDownloadText(base + '-raw.eml',     DEC_PAYLOAD.raw_source  || '', 'message/rfc822');
+      else if (kind === 'source')  srDownloadText(base + '-raw.eml',     srSourceForDownload(DEC_PAYLOAD), 'message/rfc822');
       else if (kind === 'json')    srDownloadText(base + '-report.json', JSON.stringify(DEC_PAYLOAD, null, 2), 'application/json');
     });
   });

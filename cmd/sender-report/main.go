@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brightcolor/sender-report/internal/analyzer"
 	"github.com/brightcolor/sender-report/internal/dnsfallback"
@@ -282,14 +283,17 @@ func processInbound(ctx context.Context, st *store.Store, engine *analyzer.Engin
 
 // encryptedPayload is the JSON structure sealed into messages.payload_enc.
 type encryptedPayload struct {
-	RawSource   string               `json:"raw_source"`
-	HeaderBlock string               `json:"header_block"`
-	Subject     string               `json:"subject"`
-	SMTPFrom    string               `json:"smtp_from"`
-	RemoteIP    string               `json:"remote_ip"`
-	HELO        string               `json:"helo"`
-	ReceivedAt  string               `json:"received_at"` // RFC3339
-	Report      model.AnalysisReport `json:"report"`
+	RawSource string `json:"raw_source"`
+	// RawSourceB64 holds the exact bytes of a source that is no valid UTF-8 (8-bit
+	// text in another charset). JSON replaces such bytes in RawSource.
+	RawSourceB64 string               `json:"raw_source_b64,omitempty"`
+	HeaderBlock  string               `json:"header_block"`
+	Subject      string               `json:"subject"`
+	SMTPFrom     string               `json:"smtp_from"`
+	RemoteIP     string               `json:"remote_ip"`
+	HELO         string               `json:"helo"`
+	ReceivedAt   string               `json:"received_at"` // RFC3339
+	Report       model.AnalysisReport `json:"report"`
 }
 
 // buildEncryptedPayload seals all sensitive message + report content with the
@@ -305,6 +309,9 @@ func buildEncryptedPayload(raw, headers, subject string, msg model.Message, repo
 		HELO:        msg.HELO,
 		ReceivedAt:  msg.ReceivedAt.Format(time.RFC3339),
 		Report:      report,
+	}
+	if !utf8.ValidString(raw) {
+		p.RawSourceB64 = base64.StdEncoding.EncodeToString([]byte(raw))
 	}
 	plainJSON, err := json.Marshal(p)
 	if err != nil {
