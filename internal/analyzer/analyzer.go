@@ -574,7 +574,7 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 		report.Checks = append(report.Checks, info("from_alignment", "Envelope-From / Header-From", 0.0, "Leerer Envelope-Absender (<>), wie bei Unzustellbarkeitsmeldungen üblich. Der Abgleich mit der From-Domain entfällt.", ""))
 	} else if fromDomain == "" || envelopeDomain == "" {
 		report.Checks = append(report.Checks, warn("from_alignment", "Envelope-From / Header-From", -0.4, "From oder Envelope-From konnte nicht sicher ermittelt werden.", "Absenderfelder konsistent setzen."))
-	} else if fromDomain == envelopeDomain || strings.HasSuffix(envelopeDomain, "."+fromDomain) {
+	} else if fromDomain == envelopeDomain || RelaxedAligned(envelopeDomain, fromDomain) {
 		report.Checks = append(report.Checks, pass("from_alignment", "Envelope-From / Header-From", 0.2, "Envelope-From und Header-From sind konsistent.", ""))
 	} else {
 		report.Checks = append(report.Checks, warn("from_alignment", "Envelope-From / Header-From", -0.7, "Envelope-From und Header-From sind nicht aligned.", "Bounce-Domain und sichtbare From-Domain besser angleichen."))
@@ -1557,7 +1557,7 @@ func displayNameCheck(fromHeader, fromDomain string) model.CheckResult {
 	// (1) Embedded e-mail address with a different domain.
 	if m := embeddedEmailPattern.FindStringSubmatch(display); m != nil {
 		embDom := strings.ToLower(m[1])
-		if rdom != "" && embDom != rdom && !strings.HasSuffix(embDom, "."+rdom) && !strings.HasSuffix(rdom, "."+embDom) {
+		if rdom != "" && embDom != rdom && !RelaxedAligned(embDom, rdom) {
 			det["embedded_domain"] = embDom
 			return withDetails(warn("display_name", "From-Anzeigename", -0.7, fmt.Sprintf("Anzeigename enthält eine fremde E-Mail-Adresse (%s), während tatsächlich von %s gesendet wird – klassisches Phishing-Muster.", m[0], rdom), "Anzeigename ohne fremde E-Mail-Adressen verwenden; Anzeigename und tatsächliche Absenderdomain konsistent halten."), det)
 		}
