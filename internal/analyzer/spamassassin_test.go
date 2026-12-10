@@ -75,7 +75,7 @@ func TestSpamAssassinCheckListsTheRules(t *testing.T) {
 		_, _ = io.WriteString(c, spamdReport)
 	}()
 
-	res := spamAssassinHeuristic(context.Background(), ln.Addr().String(), "Subject: x\r\n\r\nHallo\r\n", 0.6)
+	res := spamAssassinHeuristic(context.Background(), ln.Addr().String(), "Subject: x\r\n\r\nHallo\r\n", 0.6, 0)
 	if cmd := <-gotCmd; !strings.HasPrefix(cmd, "REPORT ") {
 		t.Errorf("Anfrage an spamd = %q, erwartet REPORT", cmd)
 	}
@@ -133,7 +133,7 @@ func TestSpamAssassinWarnsOnlyNearTheLimit(t *testing.T) {
 		{3.5, 0, "pass"}, // ohne Angabe gilt die Vorgabe 0,9
 	} {
 		resp := "SPAMD/1.1 0 EX_OK\r\nSpam: False ; " + strconv.FormatFloat(tc.score, 'f', 1, 64) + " / 5.0\r\n\r\n"
-		res := spamAssassinHeuristic(context.Background(), fakeSpamd(t, resp), "Subject: x\r\n\r\nHallo", tc.ratio)
+		res := spamAssassinHeuristic(context.Background(), fakeSpamd(t, resp), "Subject: x\r\n\r\nHallo", tc.ratio, 0)
 		if res.Status != tc.want {
 			t.Errorf("Wert %.1f bei Anteil %v: Status %q, erwartet %q", tc.score, tc.ratio, res.Status, tc.want)
 		}

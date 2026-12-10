@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -47,9 +48,13 @@ type Options struct {
 	HiddenHTMLMax int
 	// SpamAssassinWarnRatio is the share of the spam limit from which the finding warns.
 	SpamAssassinWarnRatio float64
-	EnableRspamd         bool
-	RspamdURL            string
-	RspamdPassword       string
+	// SpamAssassinTimeout und RspamdTimeout begrenzen den Aufruf des Filters;
+	// 0 nimmt die Vorgabe aus config.
+	SpamAssassinTimeout time.Duration
+	RspamdTimeout       time.Duration
+	EnableRspamd        bool
+	RspamdURL           string
+	RspamdPassword      string
 	// Group C — opt-in third-party reputation checks (off by default).
 	EnableDomainAge          bool
 	EnableDomainBlocklist    bool
@@ -830,12 +835,12 @@ func (e *Engine) Analyze(ctx context.Context, in Input) (report model.AnalysisRe
 		}
 		if e.opts.EnableSpamAssassin && strings.TrimSpace(e.opts.SpamAssassinHostPort) != "" {
 			netTasks = append(netTasks, checkTask{"spamassassin", func(c context.Context) []model.CheckResult {
-				return one(spamAssassinHeuristic(c, e.opts.SpamAssassinHostPort, in.Message.RawSource, e.opts.SpamAssassinWarnRatio))
+				return one(spamAssassinHeuristic(c, e.opts.SpamAssassinHostPort, in.Message.RawSource, e.opts.SpamAssassinWarnRatio, e.opts.SpamAssassinTimeout))
 			}})
 		}
 		if e.opts.EnableRspamd && strings.TrimSpace(e.opts.RspamdURL) != "" {
 			netTasks = append(netTasks, checkTask{"rspamd", func(c context.Context) []model.CheckResult {
-				return one(rspamdHeuristic(c, e.opts.RspamdURL, e.opts.RspamdPassword, in.Message))
+				return one(rspamdHeuristic(c, e.opts.RspamdURL, e.opts.RspamdPassword, in.Message, e.opts.RspamdTimeout))
 			}})
 		}
 		// Group C — opt-in third-party reputation checks (off by default). Enabled
@@ -5016,27 +5021,60 @@ func rblGenericRecommendation(remoteIP string) string {
 	return fmt.Sprintf("Wenn ein RBL-Listing auftritt: Ursache für IP %s zuerst abstellen, Versand temporär stoppen, Logs und Queue prüfen, dann über die jeweilige Provider-Seite delisten. Ohne behobene Ursache führt Delisting fast immer zu erneutem Listing.", emptyFallback(remoteIP, "<sender-ip>"))
 }
 
-func spamAssassinHeuristic(ctx context.Context, hostport, raw string, warnRatio float64) model.CheckResult {
+// isTimeout meldet, ob ein Netzwerkfehler vom abgelaufenen Zeitlimit kommt.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// spamFilterTimedOut ist der Befund, wenn ein Spamfilter zu lange braucht. Er
+// zählt keine Punkte, denn über die Nachricht sagt er nichts aus.
+func spamFilterTimedOut(id, name, setting string, timeout time.Duration) model.CheckResult {
+	return info(id, name, 0.0,
+		fmt.Sprintf("%s hat nicht rechtzeitig geantwortet (Zeitlimit %s).", name, config.FormatDuration(timeout)),
+		fmt.Sprintf("Die Testmail erneut senden. Tritt das wiederholt auf, erhöht der Betreiber %s.", setting))
+}
+
+func spamAssassinHeuristic(ctx context.Context, hostport, raw string, warnRatio float64, timeout time.Duration) model.CheckResult {
 	details := map[string]string{"spamd_hostport": hostport}
-	d := net.Dialer{Timeout: 3 * time.Second}
+	if timeout <= 0 {
+		timeout = config.DefaultSpamAssassinTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	timedOut := func(err error) model.CheckResult {
+		details["error"] = err.Error()
+		return withDetails(spamFilterTimedOut("spamassassin", "SpamAssassin", "SPAMASSASSIN_TIMEOUT", timeout), details)
+	}
+	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", hostport)
 	if err != nil {
+		if isTimeout(err) {
+			return timedOut(err)
+		}
 		details["error"] = err.Error()
 		return withDetails(info("spamassassin", "SpamAssassin", 0.0, "SpamAssassin nicht erreichbar.", "Optionalen spamd-Dienst prüfen oder Option deaktivieren."), details)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	deadline, _ := ctx.Deadline()
+	_ = conn.SetDeadline(deadline)
 
 	req := fmt.Sprintf("REPORT SPAMC/1.5\r\nContent-length: %d\r\n\r\n%s", len(raw), raw)
 	if _, err := conn.Write([]byte(req)); err != nil {
+		if isTimeout(err) {
+			return timedOut(err)
+		}
 		details["error"] = err.Error()
 		return withDetails(info("spamassassin", "SpamAssassin", 0.0, "SpamAssassin Anfrage fehlgeschlagen.", "spamd-Verbindung prüfen."), details)
 	}
 
 	resp, err := readLimited(conn, 64*1024)
 	if err != nil {
+		if isTimeout(err) {
+			return timedOut(err)
+		}
 		details["error"] = err.Error()
-		return withDetails(info("spamassassin", "SpamAssassin", 0.0, "SpamAssassin Antwort nicht lesbar.", "spamd Antwortformat prüfen."), details)
+		return withDetails(info("spamassassin", "SpamAssassin", 0.0, "SpamAssassin Antwort nicht lesbar.", "Die Testmail erneut senden. Bleibt es dabei, prüft der Betreiber den spamd-Dienst."), details)
 	}
 	lower := strings.ToLower(string(resp))
 	spamLine := ""
@@ -5162,10 +5200,13 @@ func rspamdEnvelopeHeaders(m model.Message) map[string]string {
 	return out
 }
 
-func rspamdHeuristic(ctx context.Context, endpointURL, password string, msg model.Message) model.CheckResult {
+func rspamdHeuristic(ctx context.Context, endpointURL, password string, msg model.Message, timeout time.Duration) model.CheckResult {
+	if timeout <= 0 {
+		timeout = config.DefaultRspamdTimeout
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewBufferString(msg.RawSource))
 	if err != nil {
-		return info("rspamd", "Rspamd", 0.0, "Rspamd request build failed.", "Check RSPAMD_URL configuration.")
+		return info("rspamd", "Rspamd", 0.0, "Die Anfrage an Rspamd ließ sich nicht aufbauen.", "Der Betreiber prüft RSPAMD_URL.")
 	}
 	req.Header.Set("Content-Type", "message/rfc822")
 	for k, v := range rspamdEnvelopeHeaders(msg) {
@@ -5175,24 +5216,30 @@ func rspamdHeuristic(ctx context.Context, endpointURL, password string, msg mode
 		req.Header.Set("Password", password)
 	}
 
-	client := &http.Client{Timeout: 6 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return info("rspamd", "Rspamd", 0.0, "Rspamd not reachable.", "Check Rspamd service availability or disable ENABLE_RSPAMD.")
+		if isTimeout(err) {
+			return spamFilterTimedOut("rspamd", "Rspamd", "RSPAMD_TIMEOUT", timeout)
+		}
+		return info("rspamd", "Rspamd", 0.0, "Rspamd ist nicht erreichbar.", "Der Betreiber prüft den Rspamd-Dienst oder schaltet ENABLE_RSPAMD ab.")
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+	if isTimeout(err) {
+		return spamFilterTimedOut("rspamd", "Rspamd", "RSPAMD_TIMEOUT", timeout)
+	}
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return info("rspamd", "Rspamd", 0.0, "Rspamd denied access (auth).", "Set correct RSPAMD_PASSWORD or adjust controller auth.")
+		return info("rspamd", "Rspamd", 0.0, "Rspamd hat den Zugriff abgelehnt.", "Der Betreiber setzt das richtige RSPAMD_PASSWORD oder passt die Freigabe des Controllers an.")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return info("rspamd", "Rspamd", 0.0, fmt.Sprintf("Rspamd HTTP status %d.", resp.StatusCode), "Check Rspamd controller endpoint.")
+		return info("rspamd", "Rspamd", 0.0, fmt.Sprintf("Rspamd hat mit HTTP-Status %d geantwortet.", resp.StatusCode), "Der Betreiber prüft den Rspamd-Endpunkt in RSPAMD_URL.")
 	}
 
 	var parsed rspamdCheckResult
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return info("rspamd", "Rspamd", 0.0, "Rspamd response parse failed.", "Verify Rspamd endpoint returns JSON (checkv2).")
+		return info("rspamd", "Rspamd", 0.0, "Die Antwort von Rspamd ist nicht lesbar.", "Der Betreiber prüft, ob RSPAMD_URL auf den Endpunkt checkv2 zeigt.")
 	}
 
 	action := strings.ToLower(strings.TrimSpace(parsed.Action))
