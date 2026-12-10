@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [@@VERSION@@] - 2026-12-10
+
+### Added
+- **Das Zeitlimit für SpamAssassin und Rspamd ist einstellbar** (`SPAMASSASSIN_TIMEOUT`,
+  `RSPAMD_TIMEOUT`, `1s` bis `25s`, Vorgaben `5s` und `6s` wie bisher). Auf kleinen Servern braucht
+  SpamAssassin länger, vor allem nach einem Neustart.
+
+### Changed
+- Überschreitet ein Spamfilter sein Zeitlimit, nennt der Bericht das Limit und die Einstellung.
+  Die Fehlermeldungen zu Rspamd sind jetzt deutsch.
+
 ## [1.46.1] - 2026-12-04
 
 ### Fixed

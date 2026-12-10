@@ -34,7 +34,7 @@ func TestRspamdBekommtUmschlagUndVollenQuelltext(t *testing.T) {
 		SMTPFrom:  "info@example.org",
 		RCPTTo:    "token@mx.example.net",
 	}
-	res := rspamdHeuristic(context.Background(), srv.URL, "", msg)
+	res := rspamdHeuristic(context.Background(), srv.URL, "", msg, 0)
 	if res.Status != "pass" {
 		t.Fatalf("Status = %q, erwartet pass (%s)", res.Status, res.Summary)
 	}

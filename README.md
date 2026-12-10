@@ -194,6 +194,7 @@ Everything via `.env` (see `.env.example`). The most important variables:
 | `SMTP_MAX_RECIPIENTS` | recipients one message may name; further ones get `452` (default `100`, `1` to `1000`) |
 | `HIDDEN_HTML_MAX` | hidden HTML elements (`display:none`, `visibility:hidden`, font size 0) that pass without a finding (default `3`, `1` to `1000`) |
 | `ENABLE_SPAMASSASSIN`, `ENABLE_RSPAMD`, … | external spam filters, optional |
+| `SPAMASSASSIN_TIMEOUT`, `RSPAMD_TIMEOUT` | how long the filter may take to answer for one message, from connecting to the full reply (default `5s` and `6s`, each `1s` to `25s`); on small servers SpamAssassin can need longer, especially after a restart |
 | `SPAMASSASSIN_WARN_RATIO` | share of the SpamAssassin spam limit from which the finding turns to a warning (default `0.9`: from 4.5 of 5.0; `0.1` to `1.0`) |
 | `ENABLE_DOMAIN_AGE`, `ENABLE_DOMAIN_BLOCKLIST`, `DOMAIN_BLOCKLIST_PROVIDERS` | force third-party checks on globally (default off) |
 | `ENABLE_INBOX_PLACEMENT`, `SEED_ACCOUNTS_FILE` | inbox placement testing via operator-configured seed accounts (default off) |

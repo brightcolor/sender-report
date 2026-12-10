@@ -77,6 +77,8 @@ func main() {
 		RBLProviders:             cfg.RBLProviders,
 		EnableSpamAssassin:       cfg.EnableSpamAssassin,
 		SpamAssassinHostPort:     cfg.SpamAssassinHostPort,
+		SpamAssassinTimeout:      cfg.SpamAssassinTimeout,
+		RspamdTimeout:            cfg.RspamdTimeout,
 		SpamAssassinWarnRatio:    cfg.SpamAssassinWarnRatio,
 		HiddenHTMLMax:            cfg.HiddenHTMLMax,
 		EnableRspamd:             cfg.EnableRspamd,

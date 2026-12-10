@@ -65,11 +65,15 @@ type Config struct {
 	// SPAMASSASSIN_WARN_RATIO — share of the spam limit (score / limit) from which
 	// the SpamAssassin finding turns to a warning.
 	SpamAssassinWarnRatio float64
-	EnableRspamd          bool
-	RspamdURL             string
-	RspamdPassword        string
-	AlertWebhookURL       string
-	TrustedProxyCIDRs     []string
+	// SPAMASSASSIN_TIMEOUT und RSPAMD_TIMEOUT: so lange darf ein Aufruf des
+	// Spamfilters dauern, vom Verbindungsaufbau bis zur vollständigen Antwort.
+	SpamAssassinTimeout time.Duration
+	RspamdTimeout       time.Duration
+	EnableRspamd        bool
+	RspamdURL           string
+	RspamdPassword      string
+	AlertWebhookURL     string
+	TrustedProxyCIDRs   []string
 	// Privacy page operator info
 	PrivacyOperatorName     string
 	PrivacyOperatorAddress  string
@@ -335,6 +339,9 @@ func Load() (Config, error) {
 	if err := loadSpamAssassinWarnRatio(&cfg); err != nil {
 		return cfg, err
 	}
+	if err := loadSpamFilterTimeouts(&cfg); err != nil {
+		return cfg, err
+	}
 	if err := loadDNSFallback(&cfg); err != nil {
 		return cfg, err
 	}
@@ -373,6 +380,37 @@ func loadSpamAssassinWarnRatio(cfg *Config) error {
 		return fmt.Errorf("SPAMASSASSIN_WARN_RATIO=%v is outside %.1f to %.1f; it is the share of the SpamAssassin spam limit from which the finding turns to a warning (0.9 warns from 4.5 of 5.0); remove it to use %.1f", ratio, MinSpamAssassinWarnRatio, MaxSpamAssassinWarnRatio, DefaultSpamAssassinWarnRatio)
 	}
 	cfg.SpamAssassinWarnRatio = ratio
+	return nil
+}
+
+// Vorgaben und Grenzen von SPAMASSASSIN_TIMEOUT und RSPAMD_TIMEOUT. Die
+// Obergrenze bleibt unter den 30s, die die gesamte Analyse einer Mail hat.
+const (
+	DefaultSpamAssassinTimeout = 5 * time.Second
+	DefaultRspamdTimeout       = 6 * time.Second
+	MinSpamFilterTimeout       = time.Second
+	MaxSpamFilterTimeout       = 25 * time.Second
+)
+
+// loadSpamFilterTimeouts reads and checks SPAMASSASSIN_TIMEOUT and RSPAMD_TIMEOUT.
+func loadSpamFilterTimeouts(cfg *Config) error {
+	for _, s := range []struct {
+		key, filter string
+		fallback    time.Duration
+		target      *time.Duration
+	}{
+		{"SPAMASSASSIN_TIMEOUT", "SpamAssassin", DefaultSpamAssassinTimeout, &cfg.SpamAssassinTimeout},
+		{"RSPAMD_TIMEOUT", "Rspamd", DefaultRspamdTimeout, &cfg.RspamdTimeout},
+	} {
+		timeout, err := getEnvDurationChecked(s.key, s.fallback)
+		if err != nil {
+			return err
+		}
+		if timeout < MinSpamFilterTimeout || timeout > MaxSpamFilterTimeout {
+			return fmt.Errorf("%s=%s is outside %s to %s; it sets how long %s may take to answer for one message; remove it to use %s", s.key, FormatDuration(timeout), FormatDuration(MinSpamFilterTimeout), FormatDuration(MaxSpamFilterTimeout), s.filter, FormatDuration(s.fallback))
+		}
+		*s.target = timeout
+	}
 	return nil
 }
 
