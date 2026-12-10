@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [@@VERSION@@] - 2026-12-10
+## [1.47.0] - 2026-12-10
 
 ### Added
 - **Das Zeitlimit für SpamAssassin und Rspamd ist einstellbar** (`SPAMASSASSIN_TIMEOUT`,
